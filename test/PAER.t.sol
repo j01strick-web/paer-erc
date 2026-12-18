@@ -908,8 +908,9 @@ contract PAERTest is Test {
 
         IPAER.AttenuateParams memory okChildP = badMaskP;
         okChildP.childLeafMask = 0x03;
+        okChildP.childCfgFlags = STD_LOCKS;
         okChildP.childGuard.validUntil = uint40(block.timestamp + 3 days);
-        bytes32 childId = paer.attenuateMandate(okChildP, _signAttenuation(PK_R1_ROOT + 10, 0, okChildP));
+        bytes32 childId = paer.attenuateMandate(okChildP, _signAttenuation(PK_R1_ROOT, 0, okChildP));
         assertEq(paer.rootMandateOf(childId), rootId);
         assertEq(paer.parentOf(childId), rootId);
 
