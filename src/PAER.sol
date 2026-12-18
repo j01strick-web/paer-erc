@@ -4,7 +4,7 @@ pragma solidity ^0.8.31;
 import {IPAER, IPAERSlashHook, IPAERVault} from "./interfaces/IPAER.sol";
 import {IERC20Minimal} from "./interfaces/IExternalStandards.sol";
 
-/// @title PAER — Policy-Bound Autonomous Agent Execution Receipt Registry
+/// @title PAER â€” Policy-Bound Autonomous Agent Execution Receipt Registry
 /// @notice Reference post-Fusaka (`EIP-7951` `0x100` & `EIP-1153` `TSTORE`) implementation of `IPAER`.
 contract PAER is IPAER {
     uint8 internal constant ALG_SECP256K1 = 0x01;
@@ -423,21 +423,18 @@ contract PAER is IPAER {
             ExecutionReceipt calldata r = rcpts[i];
             if (r.mandateId != mandateId) revert MandateNotLive(r.mandateId, 0);
             curSeq += 1;
-            runningHead = bytes32(
-                bytes12(
-                    _validateAsyncStep(
-                        mandateId,
-                        cfg,
-                        guard,
-                        r,
-                        runningHead,
-                        curSeq,
-                        agentSigs[i],
-                        needCp ? counterpartySigs[i] : emptySig,
-                        daAuxs[i]
-                    )
-                )
+            runningHead = _validateAsyncStep(
+                mandateId,
+                cfg,
+                guard,
+                r,
+                runningHead,
+                curSeq,
+                agentSigs[i],
+                needCp ? counterpartySigs[i] : emptySig,
+                daAuxs[i]
             );
+            runningHead = bytes32(bytes12(runningHead));
             batchDelta += r.quantizedSpend;
             if (baseSpend + batchDelta > guard.maxCumSpend) {
                 revert SpendCapExceeded(mandateId, baseSpend + batchDelta, guard.maxCumSpend);
@@ -467,21 +464,47 @@ contract PAER is IPAER {
         }
     }
 
-    function _computeDeltaAndHead(
-        bytes32 prevHead,
-        uint64 seq,
-        bytes32 intentHash,
+    function _computeDeltaHash(
         address target,
         bytes4 sel,
         address spendAsset,
         uint256 effOutflow,
         uint256 retInflow,
+        uint8 status
+    ) private pure returns (bytes32 h) {
+        assembly ("memory-safe") {
+            let p := mload(0x40)
+            mstore(p, shl(96, target))
+            mstore(add(p, 20), and(sel, shl(224, 0xffffffff)))
+            mstore(add(p, 24), shl(96, spendAsset))
+            mstore(add(p, 44), effOutflow)
+            mstore(add(p, 76), retInflow)
+            mstore8(add(p, 108), status)
+            h := keccak256(p, 109)
+        }
+    }
+
+    function _computeSyncDeltaAndHead(
+        ActionIntent calldata intent,
+        PolicyLeaf calldata leaf,
+        uint64 expectedSeq,
+        bytes4 sel,
+        uint256 effOutflow,
+        uint256 retInflow,
         uint64 qSpend
     ) private pure returns (bytes32 deltaHash, bytes32 newHead) {
-        deltaHash = keccak256(
-            abi.encodePacked(target, sel, spendAsset, effOutflow, retInflow, OUTCOME_EXECUTED_OK)
+        deltaHash = _computeDeltaHash(
+            leaf.target, sel, leaf.spendAsset, effOutflow, retInflow, OUTCOME_EXECUTED_OK
         );
-        newHead = _computeReceiptHead(prevHead, seq, intentHash, deltaHash, qSpend, OUTCOME_EXECUTED_OK);
+        bytes32 intentDigest = _structHashIntent(intent);
+        newHead = _computeReceiptHead(
+            intent.prevReceiptHead,
+            expectedSeq,
+            intentDigest,
+            deltaHash,
+            qSpend,
+            OUTCOME_EXECUTED_OK
+        );
     }
 
     function _checkAsyncHeader(bytes32 mandateId, bytes32 prevHead)
@@ -945,13 +968,11 @@ contract PAER is IPAER {
         if ((cfg & 0x00E0) != 0) _syncAncestors(intent.mandateId, qSpend, 0, false);
 
         bytes32 deltaHash;
-        (deltaHash, newHead) = _computeDeltaAndHead(
-            intent.prevReceiptHead,
+        (deltaHash, newHead) = _computeSyncDeltaAndHead(
+            intent,
+            leaf,
             expectedSeq,
-            _structHashIntent(intent),
-            leaf.target,
             sel,
-            leaf.spendAsset,
             effOutflow,
             retInflow,
             qSpend
@@ -1423,8 +1444,17 @@ contract PAER is IPAER {
         bytes32 deltaHash,
         uint64 quantizedSpend,
         uint8 outcomeStatus
-    ) internal pure returns (bytes32) {
-        return keccak256(abi.encodePacked(bytes32(bytes12(prevHead)), seq, intentHash, deltaHash, quantizedSpend, outcomeStatus));
+    ) internal pure returns (bytes32 h) {
+        assembly ("memory-safe") {
+            let p := mload(0x40)
+            mstore(p, and(prevHead, shl(160, 0xffffffffffffffffffffffff)))
+            mstore(add(p, 32), shl(192, seq))
+            mstore(add(p, 40), intentHash)
+            mstore(add(p, 72), deltaHash)
+            mstore(add(p, 104), shl(192, quantizedSpend))
+            mstore8(add(p, 112), outcomeStatus)
+            h := keccak256(p, 113)
+        }
     }
 
     function _buildCfg(uint8 alg, uint8 scaleExp, uint8 depth, uint8 rotCount, uint16 userFlags) internal pure returns (uint32) {
