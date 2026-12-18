@@ -1201,57 +1201,86 @@ def run_live_crypto_trials(trials_per_category: int = 500) -> AdversarialMetrics
 # =============================================================================
 
 def model_fork_sensitivity_and_da() -> Dict[str, object]:
-    """Computes session scaling (M actions) and DA tier scaling (L_P bytes) across
-    post-Fusaka mainnet (`osaka`: EIP-7951, EIP-7623, EIP-7918) and scheduled
-    Glamsterdam (`EIP-7773`: EIP-2780 intrinsic, EIP-7976 64/64 calldata floor,
-    EIP-8037 1,530 CPSB state-gas = 97,920 state-gas/new slot, EIP-8038 access/write).
+    """Computes session scaling (M actions) and DA tier scaling (L_P bytes) calibrated
+    directly to the 22 isolated cold-storage PAERBench.t.sol measurements under
+    post-Fusaka mainnet (`osaka`: EIP-7951, EIP-1153, EIP-7623, EIP-7918) and
+    scheduled Glamsterdam (`EIP-7773`: EIP-2780 base -6,000, EIP-7976 64 B/byte floor,
+    EIP-8037 97,920 state-gas/new 32B slot, EIP-8038 +900 cold acct / +1,400 cold SLOAD / +7,100 warm SSTORE).
     """
-    # Calibrated baseline execution trace components per operation:
-    # 1. PAER anchorReceipt (0x02 P-256, O(1) warm reset, 516 B calldata: ~220 zero, 296 nz)
-    # 2. PAER anchorReceiptBatch (m=64, 1 warm reset amortized, 64x 0x100 P-256)
-    # 3. PAER + ERC-7710 Single Enforcer Swap vs. 5-Enforcer ERC-7710 Swap
-    # 4. Naive O(M) Per-Receipt Registry (writes 3 new 32-byte slots = 192 B state per receipt!)
+    # Exact measured post-Fusaka (`osaka`) isolated cold-storage L1 tx gas (PAERBench.t.sol):
+    #   Bench 03 (PAER direct sync DEX swap, 0x02 P-256 + TSTORE):   132,609 gas (1,284 B cd)
+    #   Bench 07 (PAER anchorReceipt, 0x02 P-256, DA 0x02):           54,809 gas (580 B cd: 311 z, 269 nz)
+    #   Bench 10 (PAER anchorReceipt, 0x02 P-256, DA 0x03 blob):      54,750 gas (612 B cd: 373 z, 239 nz)
+    #   Bench 12 (PAER anchorReceiptBatch m=16, 0x02 P-256):         364,869 gas (7,972 B cd)
+    #   Bench 13 (PAER anchorReceiptBatch m=64, 0x02 P-256):       1,352,102 gas (31,012 B cd)
+    #   Bench 17 (ERC-7710 + PAER 1-enforcer CompactIntent swap):    164,076 gas (1,380 B cd; exec=130,800)
+    #   Bench 18 (Baseline ERC-7710 5 external caveat enforcers):    162,509 gas (1,124 B cd; exec=133,017)
+    #   Bench 19 (Baseline Naive O(M) 5-slot StoredReceipt registry):157,378 gas (420 B cd: 186 z, 234 nz)
+
+    paer_single_osaka = 54_809
+    # Exact linear fit from Bench 12 (m=16: 364,869) & Bench 13 (m=64: 1,352,102)
+    batch_fixed_osaka = 35_791.333333333336
+    batch_marg_osaka = 20_567.354166666668
+    batch_fixed_cd = 292
+    batch_marg_cd = 480  # 292 + 16*480 = 7,972; 292 + 64*480 = 31,012 (exact!)
+
+    naive_om_osaka = 157_378
+    paer_sync_osaka = 132_609
+    paer_7710_osaka = 164_076
+    five_7710_osaka = 162_509
+
+    # Glamsterdam (`EIP-7773`) per-tx deltas from exact cold-touch & SSTORE accounting:
+    # - PAER single/batch header: -6,000 (2780) + 900 (1 acct) + 4*1,400 (4 cold SLOAD) + 7,100 (1 warm SSTORE) = +7,600
+    paer_header_glam_delta = 7_600
+    paer_single_glam = max(paer_single_osaka + paer_header_glam_delta, 15_000 + 64 * 580)  # 62,409 (exec-bound)
+
+    # - Naive O(M) (5 new 32B slots in StoredReceipt):
+    #   5*20,000 exec SSTORE moves to 5*97,920 = 489,600 EIP-8037 state-gas;
+    #   exec delta = -100,000 - 6,000 + 900 (1 acct) + 8*1,400 (3 SLOAD + 5 cold slot access) + 7,100 (latestSeq) = -86,800
+    naive_glam_exec_1 = max(naive_om_osaka - 86_800, 15_000 + 64 * 420)  # 70,578
+    naive_glam_state_1 = 5 * 97_920  # 489,600
+
+    # - Sync DEX swaps under Glamsterdam:
+    #   Direct PAER (5 accts, 10 cold SLOADs, 3 warm SSTOREs): delta = -6000 + 4500 + 14000 + 21300 = +33,800 -> 166,409
+    paer_sync_glam = max(paer_sync_osaka + 33_800, 15_000 + 64 * 1_284)
+    #   ERC-7710 + PAER (7 accts, 12 cold SLOADs, 3 warm SSTOREs): delta = -6000 + 6300 + 16800 + 21300 = +38,400 -> 202,476
+    paer_7710_glam = max(paer_7710_osaka + 38_400, 15_000 + 64 * 1_380)
+    #   5-Enforcer ERC-7710 (10 accts, 12 cold SLOADs, 4 warm SSTOREs): delta = -6000 + 9000 + 16800 + 28400 = +48,200 -> 210,709
+    five_7710_glam = max(five_7710_osaka + 48_200, 15_000 + 64 * 1_124)
+
     session_lengths = [1, 4, 16, 64, 256, 1024]
     session_rows = []
     for m in session_lengths:
-        # Post-Fusaka (`osaka`) modeled total L1 gas across M actions
-        paer_single_osaka = m * 53_400
-        batches64 = math.ceil(m / 64)
-        paer_batch_osaka = batches64 * 26_500 + m * 20_100
-        naive_om_osaka = m * 116_800  # 3 cold zero->nz SSTOREs (66,300) + warm latestSeq + P-256 + intrinsic
-
-        # Glamsterdam (`EIP-7773`):
-        # - EIP-2780 zero-value call base = 15,000 (-6,000 vs 21,000)
-        # - EIP-7976 calldata floor = 64 * calldata_bytes (516 * 64 = 33,024 floor)
-        # - EIP-8038 warm storage update = 10,000 (+7,100 vs 2,900), cold SLOAD = 3,500
-        # - EIP-8037 new storage slot state-gas = 97,920 per new 32B slot (0 for PAER steady-state; 3 * 97,920 = 293,760 for Naive O(M)!)
-        paer_single_glam_exec = m * 56_800
-        paer_single_glam_state = 0
-        paer_batch_glam_exec = batches64 * 28_000 + m * 23_400
-        paer_batch_glam_state = 0
-        naive_om_glam_exec = m * 82_400
-        naive_om_glam_state = m * (3 * 97_920)
-
-        # Synchronous Swap: PAER 1-Enforcer ERC-7710 vs. 5-External-Enforcer ERC-7710
-        paer_7710_osaka = m * 124_500
-        five_7710_osaka = m * 149_800   # +4 extra cold enforcer contracts & extra SLOAD/SSTORE
-        paer_7710_glam  = m * 138_200
-        five_7710_glam  = m * 176_400   # EIP-8038 penalizes 4 extra cold contract touches + extra state writes
+        if m == 1:
+            b_osaka = paer_single_osaka
+            b_glam = paer_single_glam
+        else:
+            full_64 = m // 64
+            rem = m % 64
+            b_osaka = full_64 * 1_352_102
+            b_glam = full_64 * max(1_352_102 + paer_header_glam_delta, 15_000 + 64 * 31_012)
+            if rem > 0:
+                rem_osaka = round(batch_fixed_osaka + rem * batch_marg_osaka)
+                rem_cd = batch_fixed_cd + rem * batch_marg_cd
+                b_osaka += rem_osaka
+                b_glam += max(rem_osaka + paer_header_glam_delta, 15_000 + 64 * rem_cd)
 
         session_rows.append({
             "actions_M": m,
-            "paer_single_osaka": paer_single_osaka,
-            "paer_batch64_osaka": paer_batch_osaka,
-            "naive_om_osaka": naive_om_osaka,
-            "paer_single_glam_total": paer_single_glam_exec + paer_single_glam_state,
-            "paer_batch64_glam_total": paer_batch_glam_exec + paer_batch_glam_state,
-            "naive_om_glam_exec": naive_om_glam_exec,
-            "naive_om_glam_state": naive_om_glam_state,
-            "naive_om_glam_combined": naive_om_glam_exec + naive_om_glam_state,
-            "paer_7710_swap_osaka": paer_7710_osaka,
-            "five_enforcer_7710_osaka": five_7710_osaka,
-            "paer_7710_swap_glam": paer_7710_glam,
-            "five_enforcer_7710_glam": five_7710_glam,
+            "paer_single_osaka": m * paer_single_osaka,
+            "paer_batch64_osaka": b_osaka,
+            "naive_om_osaka": m * naive_om_osaka,
+            "paer_single_glam_total": m * paer_single_glam,
+            "paer_batch64_glam_total": b_glam,
+            "naive_om_glam_exec": m * naive_glam_exec_1,
+            "naive_om_glam_state": m * naive_glam_state_1,
+            "naive_om_glam_combined": m * (naive_glam_exec_1 + naive_glam_state_1),
+            "paer_sync_swap_osaka": m * paer_sync_osaka,
+            "paer_7710_swap_osaka": m * paer_7710_osaka,
+            "five_enforcer_7710_osaka": m * five_7710_osaka,
+            "paer_sync_swap_glam": m * paer_sync_glam,
+            "paer_7710_swap_glam": m * paer_7710_glam,
+            "five_enforcer_7710_glam": m * five_7710_glam,
         })
 
     # Agnostic DA Scaling across transcript sizes L_P (256 B .. 64 KiB)
@@ -1259,29 +1288,33 @@ def model_fork_sensitivity_and_da() -> Dict[str, object]:
     usable_blob_bytes = 126_976
     eip7918_blob_floor_exec_eq = 8_192  # 2**13 exec-gas eq per blob (1/16 reserve floor)
     da_rows = []
+    base_exec_02 = 28_261
+    base_cd_z, base_cd_nz = 311, 269  # exact Bench 07 calldata composition (580 B)
+
     for lp in payload_sizes:
-        # Assume compressed MCP/zstd transcript has ~92% non-zero bytes, 8% zero bytes
+        # Compressed MCP/zstd transcript (~92% non-zero bytes, 8% zero bytes)
         z_b = int(round(0.08 * lp))
         nz_b = lp - z_b
-        base_cd_z, base_cd_nz = 220, 296
 
         # Mode 0x01 inline calldata under Osaka (EIP-7623: 10/40 floor) vs Glamsterdam (EIP-7976: 64/64 floor)
-        exec_plus_2028 = 27_400 + 21_000 + 4 * (base_cd_z + z_b) + 16 * (base_cd_nz + nz_b) + 6 * math.ceil(lp / 32)
+        exec_plus_2028 = (
+            base_exec_02 + 21_000 + 4 * (base_cd_z + z_b) + 16 * (base_cd_nz + nz_b) + 6 * math.ceil(lp / 32)
+        )
         floor_7623 = 21_000 + 10 * ((base_cd_z + z_b) + 4 * (base_cd_nz + nz_b))
         m01_osaka = max(exec_plus_2028, floor_7623)
 
-        floor_7976 = 15_000 + 64 * (516 + lp)
-        m01_glam = max(exec_plus_2028 + 3_400, floor_7976)
+        floor_7976 = 15_000 + 64 * (580 + lp)
+        m01_glam = max(exec_plus_2028 + paer_header_glam_delta, floor_7976)
 
-        # Mode 0x02 CIDv1 (constant 32-byte digest)
-        m02_osaka = 53_400
-        m02_glam = 56_800
+        # Mode 0x02 CIDv1 (exact Bench 07: 54,809 Osaka / 62,409 Glam)
+        m02_osaka = paer_single_osaka
+        m02_glam = paer_single_glam
 
-        # Mode 0x03 EIP-4844 / PeerDAS Blob (1:1 dedicated vs k_mux multiplexed)
+        # Mode 0x03 EIP-4844 / PeerDAS Blob (exact Bench 10 base: 54,750 gas)
         k_mux = max(1, usable_blob_bytes // lp)
-        m03_1to1_osaka = 53_250 + eip7918_blob_floor_exec_eq
-        m03_mux_floor_osaka = round(53_250 + eip7918_blob_floor_exec_eq / k_mux)
-        m03_mux_10x_osaka = round(53_250 + (10 * eip7918_blob_floor_exec_eq) / k_mux)
+        m03_1to1_osaka = 54_750 + eip7918_blob_floor_exec_eq
+        m03_mux_floor_osaka = round(54_750 + eip7918_blob_floor_exec_eq / k_mux)
+        m03_mux_10x_osaka = round(54_750 + (10 * eip7918_blob_floor_exec_eq) / k_mux)
 
         da_rows.append({
             "payload_bytes": lp,
