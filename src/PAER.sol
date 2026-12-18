@@ -967,17 +967,13 @@ contract PAER is IPAER {
         if (r.quantizedSpend > guard.maxPerAction) {
             revert SpendCapExceeded(mandateId, r.quantizedSpend, guard.maxPerAction);
         }
-        computedHead = _computeReceiptHead(prevHead, expectedSeq, r.intentHash, r.deltaHash, r.quantizedSpend, r.outcomeStatus);
+        computedHead = _computeReceiptHead(
+            prevHead, expectedSeq, r.intentHash, r.deltaHash, r.quantizedSpend, r.outcomeStatus
+        );
         if (computedHead != r.receiptHead) revert InvalidReceiptHead(computedHead, r.receiptHead);
 
         bytes32 resolvedDaPtr = _resolveAndValidateDA(r.daMode, r.daCommitment, daAux);
-        bytes32 dig = _hashTypedData(_structHashReceipt(r));
-        if (!_verifySig(mandateId, cfg, dig, agentSig)) {
-            revert InvalidSignature(mandateId, uint8(cfg >> 16));
-        }
-        if ((cfg & FLAG_REQUIRE_COUNTERPARTY_SIG) != 0) {
-            _verifyCounterpartySig(mandateId, dig, cpSig);
-        }
+        _verifyAsyncReceiptSigs(mandateId, cfg, r, agentSig, cpSig);
         emit ReceiptCommitted(
             mandateId,
             expectedSeq,
@@ -989,6 +985,22 @@ contract PAER is IPAER {
             r.daMode,
             resolvedDaPtr
         );
+    }
+
+    function _verifyAsyncReceiptSigs(
+        bytes32 mandateId,
+        uint32 cfg,
+        ExecutionReceipt calldata r,
+        bytes calldata agentSig,
+        bytes calldata cpSig
+    ) private view {
+        bytes32 dig = _hashTypedData(_structHashReceipt(r));
+        if (!_verifySig(mandateId, cfg, dig, agentSig)) {
+            revert InvalidSignature(mandateId, uint8(cfg >> 16));
+        }
+        if ((cfg & FLAG_REQUIRE_COUNTERPARTY_SIG) != 0) {
+            _verifyCounterpartySig(mandateId, dig, cpSig);
+        }
     }
 
     /// @dev Unified O(depth) ancestor walk handling liveness checks, spend debiting, and attenuation cap verification.
