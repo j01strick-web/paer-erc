@@ -32,13 +32,22 @@ contract ERC7710ReceiptEnforcer is ICaveatEnforcer {
     uint16 internal constant LEAF_ALLOW_BOUNDED_APPROVE = 0x0001;
     uint16 internal constant LEAF_PIN_FIRST_ARG_ADDR    = 0x0004;
 
-    bytes4 internal constant SEL_ERC20_APPROVE         = 0x095ea7b3;
-    bytes4 internal constant SEL_INCREASE_ALLOWANCE    = 0x39509351;
-    bytes4 internal constant SEL_SET_APPROVAL_FOR_ALL  = 0xa22cb465;
-    bytes4 internal constant SEL_ERC2612_PERMIT        = 0xd505accf;
-    bytes4 internal constant SEL_PERMIT2_APPROVE       = 0x87517c45;
-    bytes4 internal constant SEL_PERMIT2_PERMIT_SINGLE = 0x2b67b570;
-    bytes4 internal constant SEL_PERMIT2_PERMIT_BATCH  = 0x30f28b7a;
+    bytes4 internal constant SEL_ERC20_APPROVE            = 0x095ea7b3;
+    bytes4 internal constant SEL_INCREASE_ALLOWANCE       = 0x39509351;
+    bytes4 internal constant SEL_SET_APPROVAL_FOR_ALL     = 0xa22cb465;
+    bytes4 internal constant SEL_ERC2612_PERMIT           = 0xd505accf;
+    bytes4 internal constant SEL_DAI_PERMIT               = 0x8fcbaf0c;
+    bytes4 internal constant SEL_PERMIT2_APPROVE          = 0x87517c45;
+    bytes4 internal constant SEL_PERMIT2_PERMIT_SINGLE    = 0x2b67b570;
+    bytes4 internal constant SEL_PERMIT2_PERMIT_BATCH     = 0x2a2d80d1;
+    bytes4 internal constant SEL_PERMIT2_XFER_SINGLE      = 0x30f28b7a;
+    bytes4 internal constant SEL_PERMIT2_XFER_BATCH       = 0xedd9444b;
+    bytes4 internal constant SEL_PERMIT2_WITNESS_SINGLE   = 0x137c29fe;
+    bytes4 internal constant SEL_PERMIT2_WITNESS_BATCH    = 0xfe8ec1a7;
+    bytes4 internal constant SEL_ERC6909_SET_OPERATOR     = 0x558a7297;
+    bytes4 internal constant SEL_ERC777_AUTH_OPERATOR     = 0x959b8c3f;
+    bytes4 internal constant SEL_AAVE_APPROVE_DELEGATION  = 0xc04a8a10;
+    bytes4 internal constant SEL_AAVE_DELEGATION_WITH_SIG = 0x0b52d558;
 
     // EIP-1153 Transient Storage Slots (keccak256("PAER_7710_TSTORE_V1") + offset)
     uint256 internal constant TSLOT_HOOK_LOCK   = 0x94b1e8c7f3a250194d6e83c2a1b07f5e4d3c2b1a09f8e7d6c5b4a39281706000;
@@ -78,7 +87,7 @@ contract ERC7710ReceiptEnforcer is ICaveatEnforcer {
 
         uint256 locked;
         assembly ("memory-safe") { locked := tload(TSLOT_HOOK_LOCK) }
-        if (locked != 0) revert HookReentrancyOrMismatch();
+        if (locked != 0 || paer.getActiveContext().locked) revert HookReentrancyOrMismatch();
 
         bytes32 pinnedRotRoot = abi.decode(terms, (bytes32));
         // Static-prefix decode: CompactIntent (8 words = 256 B) + PolicyLeaf (9 words = 288 B) = 544 B
@@ -99,7 +108,7 @@ contract ERC7710ReceiptEnforcer is ICaveatEnforcer {
         if (execTarget != leaf.target) revert ExecutionIntentMismatch();
 
         IPAER.PackedMandateState memory st = paer.getMandateState(ci.mandateId);
-        _validateInnerCalldata(st.cfg, execValue, leaf, innerData);
+        _validateInnerCalldata(st.cfg, execValue, ci.maxRawOutflow, leaf, innerData);
 
         address watchedSpender = (leaf.spendAsset != address(0) && leaf.spendAsset == leaf.target)
             ? (leaf.recipient != address(0) ? leaf.recipient : leaf.target)
@@ -225,6 +234,7 @@ contract ERC7710ReceiptEnforcer is ICaveatEnforcer {
     function _validateInnerCalldata(
         uint32 cfg,
         uint256 callValue,
+        uint256 maxRawOutflow,
         IPAER.PolicyLeaf memory leaf,
         bytes calldata innerData
     ) internal pure returns (bytes4 sel) {
@@ -245,14 +255,7 @@ contract ERC7710ReceiptEnforcer is ICaveatEnforcer {
         if (sel == bytes4(0) || sel != leaf.selector) revert IPAER.InvalidCalldataSelector();
 
         if ((cfg & FLAG_STRICT_INDIRECT_LOCK) != 0) {
-            bool isIndirect = (sel == SEL_ERC20_APPROVE)
-                || (sel == SEL_INCREASE_ALLOWANCE)
-                || (sel == SEL_SET_APPROVAL_FOR_ALL)
-                || (sel == SEL_ERC2612_PERMIT)
-                || (sel == SEL_PERMIT2_APPROVE)
-                || (sel == SEL_PERMIT2_PERMIT_SINGLE)
-                || (sel == SEL_PERMIT2_PERMIT_BATCH);
-            if (isIndirect) {
+            if (_isIndirectSelector(sel)) {
                 bool okApprove = (sel == SEL_ERC20_APPROVE)
                     && ((leaf.leafFlags & LEAF_ALLOW_BOUNDED_APPROVE) != 0)
                     && (innerData.length == 68)
@@ -261,6 +264,8 @@ contract ERC7710ReceiptEnforcer is ICaveatEnforcer {
                 if (!okApprove) revert IPAER.IndirectAuthorityBlocked(sel);
                 address spender = _decodeCleanAddr(innerData[4:36]);
                 if (spender != leaf.recipient) revert IPAER.RecipientMismatch(leaf.recipient, spender);
+                uint256 approveAmt = uint256(bytes32(innerData[36:68]));
+                if (approveAmt > maxRawOutflow) revert IPAER.OutflowExceedsIntentBound(approveAmt, maxRawOutflow);
             }
         }
         if (leaf.recipient != address(0) && (leaf.leafFlags & LEAF_PIN_FIRST_ARG_ADDR) != 0) {
@@ -268,6 +273,25 @@ contract ERC7710ReceiptEnforcer is ICaveatEnforcer {
             address arg0 = _decodeCleanAddr(innerData[4:36]);
             if (arg0 != leaf.recipient) revert IPAER.RecipientMismatch(leaf.recipient, arg0);
         }
+    }
+
+    function _isIndirectSelector(bytes4 sel) internal pure returns (bool) {
+        return (sel == SEL_ERC20_APPROVE)
+            || (sel == SEL_INCREASE_ALLOWANCE)
+            || (sel == SEL_SET_APPROVAL_FOR_ALL)
+            || (sel == SEL_ERC2612_PERMIT)
+            || (sel == SEL_DAI_PERMIT)
+            || (sel == SEL_PERMIT2_APPROVE)
+            || (sel == SEL_PERMIT2_PERMIT_SINGLE)
+            || (sel == SEL_PERMIT2_PERMIT_BATCH)
+            || (sel == SEL_PERMIT2_XFER_SINGLE)
+            || (sel == SEL_PERMIT2_XFER_BATCH)
+            || (sel == SEL_PERMIT2_WITNESS_SINGLE)
+            || (sel == SEL_PERMIT2_WITNESS_BATCH)
+            || (sel == SEL_ERC6909_SET_OPERATOR)
+            || (sel == SEL_ERC777_AUTH_OPERATOR)
+            || (sel == SEL_AAVE_APPROVE_DELEGATION)
+            || (sel == SEL_AAVE_DELEGATION_WITH_SIG);
     }
 
     function _decodeCleanAddr(bytes calldata word32) internal pure returns (address) {

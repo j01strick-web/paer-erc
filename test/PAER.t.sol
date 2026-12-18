@@ -636,21 +636,23 @@ contract PAERTest is Test {
         assertEq(paer.getMandateState(mSha).breachCount, 1);
         assertEq(paer.getMandateState(mSha).cfg & paer.FLAG_PAUSED(), 0);
 
+        bytes32 p1Sha = bytes32(bytes12(r1.receiptHead));
         IPAER.ExecutionReceipt memory r2 = _buildReceipt(
-            mSha, 2, r1.receiptHead, keccak256("x402-2"), keccak256("delta-2"), 0, 0x02, 0x00, bytes32(0)
+            mSha, 2, p1Sha, keccak256("x402-2"), keccak256("delta-2"), 0, 0x02, 0x00, bytes32(0)
         );
-        paer.anchorReceipt(r2, r1.receiptHead, _signP256(PK_R1_ROOT, _receiptDigest(r2), true), "", "");
+        paer.anchorReceipt(r2, p1Sha, _signP256(PK_R1_ROOT, _receiptDigest(r2), true), "", "");
         IPAER.PackedMandateState memory stPaused = paer.getMandateState(mSha);
         assertEq(stPaused.seq, 2);
         assertEq(stPaused.breachCount, 2);
         assertTrue((stPaused.cfg & paer.FLAG_PAUSED()) != 0);
 
+        bytes32 p2Sha = bytes32(bytes12(r2.receiptHead));
         IPAER.ExecutionReceipt memory r3 = _buildReceipt(
-            mSha, 3, r2.receiptHead, keccak256("x402-3"), keccak256("delta-3"), 10, 0x03, 0x00, bytes32(0)
+            mSha, 3, p2Sha, keccak256("x402-3"), keccak256("delta-3"), 10, 0x03, 0x00, bytes32(0)
         );
         bytes memory sig3 = _signP256(PK_R1_ROOT, _receiptDigest(r3), true);
         vm.expectRevert(abi.encodeWithSelector(IPAER.MandateNotLive.selector, mSha, stPaused.cfg));
-        paer.anchorReceipt(r3, r2.receiptHead, sig3, "", "");
+        paer.anchorReceipt(r3, p2Sha, sig3, "", "");
 
         bytes32 m1271 = paer.registerMandate(
             0x03, 6, STD_LOCKS, abi.encodePacked(address(gw1271)), principalEOA, address(vault), address(0), polRoot, 0x0f, _defaultGuard(200, 1_000), bytes32("GW1271")
@@ -688,7 +690,7 @@ contract PAERTest is Test {
             );
             sigs[i] = _signP256(PK_R1_ROOT, _receiptDigest(rcpts[i]), false);
             auxs[i] = "";
-            prev = rcpts[i].receiptHead;
+            prev = bytes32(bytes12(rcpts[i].receiptHead));
         }
 
         paer.anchorReceiptBatch(rcpts, h0, sigs, cpSigs, auxs);
@@ -705,7 +707,7 @@ contract PAERTest is Test {
 
         IPAER.ExecutionReceipt memory r0 = _buildReceipt(mId, 1, prev, keccak256("i0"), keccak256("d0"), 10, 0x03, 0x00, bytes32(0));
         paer.anchorReceipt(r0, prev, _signP256(PK_R1_ROOT, _receiptDigest(r0), false), "", "");
-        prev = r0.receiptHead;
+        prev = bytes32(bytes12(r0.receiptHead));
 
         bytes memory transcript = bytes('{"tool":"x402.fetch","cost_usdc":15}');
         IPAER.ExecutionReceipt memory r1 = _buildReceipt(mId, 2, prev, keccak256("i1"), keccak256("d1"), 15, 0x03, 0x01, keccak256(transcript));
@@ -715,11 +717,11 @@ contract PAERTest is Test {
         );
         paer.anchorReceipt(r1, prev, sig1, "", "tampered");
         paer.anchorReceipt(r1, prev, sig1, "", transcript);
-        prev = r1.receiptHead;
+        prev = bytes32(bytes12(r1.receiptHead));
 
         IPAER.ExecutionReceipt memory r2 = _buildReceipt(mId, 3, prev, keccak256("i2"), keccak256("d2"), 20, 0x03, 0x02, sha256("parquet-trace"));
         paer.anchorReceipt(r2, prev, _signP256(PK_R1_ROOT, _receiptDigest(r2), false), "", "");
-        prev = r2.receiptHead;
+        prev = bytes32(bytes12(r2.receiptHead));
 
         bytes32 vBlob = bytes32(uint256(0x01) << 248 | uint256(uint248(uint256(sha256("kzg-commitment")))));
         bytes32[] memory blobs = new bytes32[](1);
@@ -728,7 +730,7 @@ contract PAERTest is Test {
 
         IPAER.ExecutionReceipt memory r3Late = _buildReceipt(mId, 4, prev, keccak256("i3"), keccak256("d3"), 25, 0x03, 0x03, bytes32(0));
         paer.anchorReceipt(r3Late, prev, _signP256(PK_R1_ROOT, _receiptDigest(r3Late), false), "", abi.encodePacked(uint8(0), uint32(2048)));
-        prev = r3Late.receiptHead;
+        prev = bytes32(bytes12(r3Late.receiptHead));
 
         IPAER.ExecutionReceipt memory r4Pre = _buildReceipt(mId, 5, prev, keccak256("i4"), keccak256("d4"), 30, 0x03, 0x03, vBlob);
         paer.anchorReceipt(r4Pre, prev, _signP256(PK_R1_ROOT, _receiptDigest(r4Pre), false), "", hex"00");
@@ -1165,7 +1167,7 @@ contract PAERTest is Test {
         IPAER.ActionIntent memory iChild2 = _mkIntent(
             childId,
             2,
-            _intentHeadAfter(iChild, leaves[1], IERC20Minimal.transfer.selector, 250e6, 0, 250),
+            bytes32(bytes12(_intentHeadAfter(iChild, leaves[1], IERC20Minimal.transfer.selector, 250e6, 0, 250))),
             address(usdc),
             0,
             xfer250,
@@ -1216,7 +1218,7 @@ contract PAERTest is Test {
         assertEq(paer.getMandateState(mId).seq, 1);
         assertEq(paer.getMandateState(mId).cumSpend, 120);
 
-        bytes32 h1 = _intentHeadAfter(i1, leaves[0], MockDirectSwapPool.swapExact.selector, 120e6, 0.06 ether, 120);
+        bytes32 h1 = bytes32(bytes12(_intentHeadAfter(i1, leaves[0], MockDirectSwapPool.swapExact.selector, 120e6, 0.06 ether, 120)));
         bytes32 mRot = _rotateR1ToR1(mId, 1, PK_R1_ROOT, PK_R1_ROOT + 90, bytes32("7710-ROT"));
 
         IPAER.ActionIntent memory i2 = _mkIntent(mRot, 2, h1, address(swapPool), 0, innerSwap, 120e6, 0.05 ether);
@@ -1247,7 +1249,7 @@ contract PAERTest is Test {
                 curId, uint64(step), prev, keccak256(abi.encodePacked("w1-", step)), keccak256("d"), 10, 0x03, 0x00, bytes32(0)
             );
             paer.anchorReceipt(r, prev, _signP256(curPk, _receiptDigest(r), false), "", "");
-            prev = r.receiptHead;
+            prev = bytes32(bytes12(r.receiptHead));
 
             uint256 rots = (step == 2) ? 2 : (step == 4 ? 8 : 0);
             for (uint256 k = 0; k < rots; ++k) {
@@ -1275,7 +1277,7 @@ contract PAERTest is Test {
                 curId, uint64(s), prev, keccak256(abi.encodePacked("w2-", s)), keccak256("d"), 5, status, 0x00, bytes32(0)
             );
             paer.anchorReceipt(r, prev, _signP256(curPk, _receiptDigest(r), false), "", "");
-            prev = r.receiptHead;
+            prev = bytes32(bytes12(r.receiptHead));
         }
         bytes32 req2 = keccak256("req-2");
         (uint8 score2, ) = validator8004.submitCheckpointValidation(curId, 42, req2, "ipfs://v2", "paer-v1");
@@ -1286,7 +1288,7 @@ contract PAERTest is Test {
                 curId, uint64(s), prev, keccak256(abi.encodePacked("w3-", s)), keccak256("d"), 0, 0x02, 0x00, bytes32(0)
             );
             paer.anchorReceipt(r, prev, _signP256(curPk, _receiptDigest(r), false), "", "");
-            prev = r.receiptHead;
+            prev = bytes32(bytes12(r.receiptHead));
         }
         vm.expectRevert();
         validator8004.submitCheckpointValidation(curId, 42, keccak256("req-3-fail"), "ipfs://v3", "paer-v1");
@@ -1384,7 +1386,8 @@ contract PAERTest is Test {
             _defaultGuard(500, 2_000),
             bytes32("PAER-SESSION-01")
         );
-        bytes32 h0 = _genesisHead(mId);
+        bytes32 h0 = _rawGenesisHead(mId);
+        bytes32 p0 = bytes32(bytes12(h0));
 
         bytes memory swapCall = abi.encodeCall(
             MockDirectSwapPool.swapExact,
@@ -1393,7 +1396,7 @@ contract PAERTest is Test {
         IPAER.ActionIntent memory s1 = IPAER.ActionIntent({
             mandateId: mId,
             seq: 1,
-            prevReceiptHead: h0,
+            prevReceiptHead: p0,
             intentHash: keccak256("session01:step1:dex-swap"),
             target: address(swapPool),
             callValue: 0,
@@ -1407,13 +1410,14 @@ contract PAERTest is Test {
             s1, leaves[0], _policyProof(leaves, 0), swapCall, _signP256(PK_R1_ROOT, _intentDigest(s1), false), "", ""
         );
         bytes32 h1 = _intentHeadAfter(s1, leaves[0], MockDirectSwapPool.swapExact.selector, 200e6, 0.102 ether, 200);
+        bytes32 p1 = bytes32(bytes12(h1));
 
         bytes memory appCall = abi.encodeCall(IERC20Minimal.approve, (address(swapPool), 150e6));
         bytes memory daStep2 = bytes('{"step":2,"allowance_usdc":150}');
         IPAER.ActionIntent memory s2 = IPAER.ActionIntent({
             mandateId: mId,
             seq: 2,
-            prevReceiptHead: h1,
+            prevReceiptHead: p1,
             intentHash: keccak256("session01:step2:bounded-approve"),
             target: address(usdc),
             callValue: 0,
@@ -1427,11 +1431,12 @@ contract PAERTest is Test {
             s2, leaves[3], _policyProof(leaves, 3), appCall, _signP256(PK_R1_ROOT, _intentDigest(s2), false), "", daStep2
         );
         bytes32 h2 = _intentHeadAfter(s2, leaves[3], IERC20Minimal.approve.selector, 150e6, 0, 150);
+        bytes32 p2 = bytes32(bytes12(h2));
 
         IPAER.ExecutionReceipt memory r3 = _buildReceipt(
             mId,
             3,
-            h2,
+            p2,
             keccak256("session01:step3:x402-inference"),
             keccak256("x402:200-OK:25usdc"),
             25,
@@ -1439,13 +1444,14 @@ contract PAERTest is Test {
             0x02,
             sha256("cidv1:step3:x402-receipt")
         );
-        paer.anchorReceipt(r3, h2, _signP256(PK_R1_ROOT, _receiptDigest(r3), false), "", "");
+        paer.anchorReceipt(r3, p2, _signP256(PK_R1_ROOT, _receiptDigest(r3), false), "", "");
         bytes32 h3 = r3.receiptHead;
+        bytes32 p3 = bytes32(bytes12(h3));
 
         IPAER.ExecutionReceipt memory r4 = _buildReceipt(
             mId,
             4,
-            h3,
+            p3,
             keccak256("session01:step4:quote-slippage-abort"),
             keccak256("aborted:quote_bps<9800"),
             0,
@@ -1454,7 +1460,7 @@ contract PAERTest is Test {
             bytes32(0)
         );
         bytes32 zeta4 = _receiptDigest(r4);
-        paer.anchorReceipt(r4, h3, _signP256(PK_R1_ROOT, zeta4, false), "", "");
+        paer.anchorReceipt(r4, p3, _signP256(PK_R1_ROOT, zeta4, false), "", "");
 
         IPAER.PackedMandateState memory fin = paer.getMandateState(mId);
         assertEq(fin.seq, 4);
@@ -1598,6 +1604,204 @@ contract PAERTest is Test {
         assertTrue(expQA >= 1 && expQB >= 1);
         assertEq(paer.getMandateState(childId).cumSpend, expQB);
         assertEq(paer.getMandateState(rootId).cumSpend, expQA + expQB);
+    }
+
+    // =========================================================================
+    // 8. v1.1.0 Security Hardening Suites (M1-M5 & O(1) Active-Lineage Lookup)
+    // =========================================================================
+
+    function test_M1_AsyncSybilSubAgentAndMultiStepOverflow_ConvictsAndProtectsHonestReplay() public {
+        (, bytes32 polRoot) = _defaultFourLeafPolicy();
+        bytes32 rootId = _registerR1Mandate(
+            PK_R1_ROOT + 300, 6, STD_LOCKS, address(slashVault), polRoot, 0x0f, _defaultGuard(1_000, 1_000), bytes32("M1-ROOT")
+        );
+        slashVault.postBond{value: 2 ether}(rootId);
+
+        IPAER.AttenuateParams memory p1 = IPAER.AttenuateParams({
+            parentMandateId: rootId,
+            childAlg: 0x02,
+            childCfgFlags: STD_LOCKS,
+            childPkEncoded: _encodeP256PubKey(PK_R1_ROOT + 301),
+            childCounterparty: address(0),
+            childLeafMask: 0x02,
+            childGuard: _defaultGuard(1_000, 1_000),
+            salt: bytes32("M1-C1")
+        });
+        bytes32 c1 = paer.attenuateMandate(p1, _signAttenuation(PK_R1_ROOT + 300, 0, p1));
+
+        IPAER.AttenuateParams memory p2 = p1;
+        p2.childPkEncoded = _encodeP256PubKey(PK_R1_ROOT + 302);
+        p2.salt = bytes32("M1-C2");
+        bytes32 c2 = paer.attenuateMandate(p2, _signAttenuation(PK_R1_ROOT + 300, 0, p2));
+
+        bytes32 h0C1 = _genesisHead(c1);
+        IPAER.ExecutionReceipt memory rC1 = _buildReceipt(c1, 1, h0C1, keccak256("c1"), keccak256("d1"), 1_000, 0x03, 0x00, bytes32(0));
+        bytes memory sigC1 = _signP256(PK_R1_ROOT + 301, _receiptDigest(rC1), false);
+        paer.anchorReceipt(rC1, h0C1, sigC1, "", "");
+
+        vm.expectRevert(IPAER.FraudProofInvalid.selector);
+        paer.challengePolicyViolationReceipt(rC1, sigC1);
+
+        bytes32 h0C2 = _genesisHead(c2);
+        IPAER.ExecutionReceipt memory rC2 = _buildReceipt(c2, 1, h0C2, keccak256("c2"), keccak256("d2"), 1_000, 0x03, 0x00, bytes32(0));
+        bytes memory sigC2 = _signP256(PK_R1_ROOT + 302, _receiptDigest(rC2), false);
+
+        vm.expectRevert(abi.encodeWithSelector(IPAER.SpendCapExceeded.selector, rootId, uint256(2_000), uint256(1_000)));
+        paer.anchorReceipt(rC2, h0C2, sigC2, "", "");
+
+        vm.prank(challengerEOA);
+        paer.challengePolicyViolationReceipt(rC2, sigC2);
+        assertTrue((paer.getMandateState(rootId).cfg & paer.FLAG_SLASHED()) != 0);
+        assertTrue((paer.getMandateState(c2).cfg & paer.FLAG_SLASHED()) != 0);
+    }
+
+    function test_M2_PerLeafCustomScale_MixedDecimals_USDC_DAI_WeightedETH() public {
+        MockERC20 dai = new MockERC20("Dai Stablecoin", 18);
+        dai.mint(address(vault), 1_000_000 ether);
+
+        IPAER.PolicyLeaf[] memory leaves = new IPAER.PolicyLeaf[](4);
+        leaves[0] = IPAER.PolicyLeaf(0, address(usdc), IERC20Minimal.transfer.selector, address(usdc), address(0), supplierEOA, 500, 0, 0x0004);
+        leaves[1] = IPAER.PolicyLeaf(1, address(dai), IERC20Minimal.transfer.selector, address(dai), address(0), supplierEOA, 500, 0, uint16(0x0014) | (uint16(18) << 8));
+        leaves[2] = IPAER.PolicyLeaf(2, supplierEOA, bytes4(0), address(0), address(0), supplierEOA, 500, 0, uint16(0x0010) | (uint16(15) << 8) | (uint16(2) << 13));
+        leaves[3] = IPAER.PolicyLeaf(3, address(usdc), IERC20Minimal.transfer.selector, address(usdc), address(0), supplierEOA, 500, 0, 0x0014);
+
+        bytes32 polRoot = _policyMerkleRoot(leaves);
+        bytes32 mId = _registerR1Mandate(PK_R1_ROOT + 310, 6, STD_LOCKS, principalEOA, polRoot, 0x0f, _defaultGuard(500, 1_000), bytes32("M2-SCALE"));
+
+        bytes memory cdUsdc = abi.encodeCall(IERC20Minimal.transfer, (supplierEOA, 100e6));
+        IPAER.ActionIntent memory i1 = _mkIntent(mId, 1, _genesisHead(mId), address(usdc), 0, cdUsdc, 100e6, 0);
+        paer.executeWithReceipt(i1, leaves[0], _policyProof(leaves, 0), cdUsdc, _signP256(PK_R1_ROOT + 310, _intentDigest(i1), false), "", "");
+        assertEq(paer.getMandateState(mId).cumSpend, 100);
+
+        bytes32 p1 = bytes32(bytes12(_intentHeadAfter(i1, leaves[0], IERC20Minimal.transfer.selector, 100e6, 0, 100)));
+        bytes memory cdDai = abi.encodeCall(IERC20Minimal.transfer, (supplierEOA, 250 ether + 1));
+        IPAER.ActionIntent memory i2 = _mkIntent(mId, 2, p1, address(dai), 0, cdDai, 251 ether, 0);
+        paer.executeWithReceipt(i2, leaves[1], _policyProof(leaves, 1), cdDai, _signP256(PK_R1_ROOT + 310, _intentDigest(i2), false), "", "");
+        assertEq(paer.getMandateState(mId).cumSpend, 351);
+
+        bytes32 p2 = bytes32(bytes12(_intentHeadAfter(i2, leaves[1], IERC20Minimal.transfer.selector, 250 ether + 1, 0, 251)));
+        IPAER.ActionIntent memory i3 = _mkIntent(mId, 3, p2, supplierEOA, 0.1 ether, "", 0.1 ether, 0);
+        paer.executeWithReceipt(i3, leaves[2], _policyProof(leaves, 2), "", _signP256(PK_R1_ROOT + 310, _intentDigest(i3), false), "", "");
+        assertEq(paer.getMandateState(mId).cumSpend, 651);
+    }
+
+    function test_M4_Canonical96BitPredecessor_RejectsDirtyLower160Bits_AndIsomorphicBatch() public {
+        (, bytes32 polRoot) = _defaultFourLeafPolicy();
+        bytes32 mSingle = _registerR1Mandate(PK_R1_ROOT + 320, 6, STD_LOCKS, principalEOA, polRoot, 0x0f, _defaultGuard(100, 1_000), bytes32("M4-S"));
+        bytes32 mBatch  = _registerR1Mandate(PK_R1_ROOT + 321, 6, STD_LOCKS, principalEOA, polRoot, 0x0f, _defaultGuard(100, 1_000), bytes32("M4-B"));
+
+        bytes32 cleanPrev = _genesisHead(mSingle);
+        bytes32 dirtyPrev = cleanPrev | bytes32(uint256(1));
+        IPAER.ExecutionReceipt memory rDirty = _buildReceipt(mSingle, 1, cleanPrev, keccak256("i"), keccak256("d"), 10, 0x03, 0x00, bytes32(0));
+        bytes memory sigDirty = _signP256(PK_R1_ROOT + 320, _receiptDigest(rDirty), false);
+
+        vm.expectRevert(abi.encodeWithSelector(IPAER.InvalidReceiptHead.selector, cleanPrev, dirtyPrev));
+        paer.anchorReceipt(rDirty, dirtyPrev, sigDirty, "", "");
+
+        bytes32 prevB = _genesisHead(mBatch);
+        IPAER.ExecutionReceipt[] memory batch = new IPAER.ExecutionReceipt[](4);
+        bytes[] memory sigs = new bytes[](4);
+        bytes[] memory cp = new bytes[](0);
+        bytes[] memory aux = new bytes[](4);
+        bytes32 curB = prevB;
+        for (uint64 k = 1; k <= 4; ++k) {
+            batch[k - 1] = _buildReceipt(mBatch, k, curB, keccak256(abi.encode(k)), keccak256("d"), 10, 0x03, 0x00, bytes32(0));
+            sigs[k - 1] = _signP256(PK_R1_ROOT + 321, _receiptDigest(batch[k - 1]), false);
+            aux[k - 1] = "";
+            curB = bytes32(bytes12(batch[k - 1].receiptHead));
+        }
+        paer.anchorReceiptBatch(batch, prevB, sigs, cp, aux);
+        assertEq(paer.getMandateState(mBatch).head96, bytes12(batch[3].receiptHead));
+    }
+
+    function test_M5_Expanded16IndirectSelectors_AndBoundedApproveMaxOutflow() public {
+        bytes4[9] memory addedSels = [
+            bytes4(0x8fcbaf0c),
+            bytes4(0x2a2d80d1),
+            bytes4(0xedd9444b),
+            bytes4(0x137c29fe),
+            bytes4(0xfe8ec1a7),
+            bytes4(0x558a7297),
+            bytes4(0x959b8c3f),
+            bytes4(0xc04a8a10),
+            bytes4(0x0b52d558)
+        ];
+
+        for (uint256 i = 0; i < addedSels.length; ++i) {
+            IPAER.PolicyLeaf[] memory lvs = new IPAER.PolicyLeaf[](1);
+            lvs[0] = IPAER.PolicyLeaf(0, address(usdc), addedSels[i], address(usdc), address(0), supplierEOA, 500, 0, 0x0001);
+            bytes32 root = _policyMerkleRoot(lvs);
+            bytes32 mId = _registerR1Mandate(PK_R1_ROOT + 330 + i, 6, STD_LOCKS, principalEOA, root, 0x01, _defaultGuard(500, 1_000), bytes32(uint256(330 + i)));
+            bytes memory cd = abi.encodePacked(addedSels[i], bytes32(uint256(uint160(supplierEOA))), uint256(100e6));
+            IPAER.ActionIntent memory intent = _mkIntent(mId, 1, _genesisHead(mId), address(usdc), 0, cd, 100e6, 0);
+            bytes32[] memory emptyProof = new bytes32[](0);
+            bytes memory sig = _signP256(PK_R1_ROOT + 330 + i, _intentDigest(intent), false);
+            vm.expectRevert(abi.encodeWithSelector(IPAER.IndirectAuthorityBlocked.selector, addedSels[i]));
+            paer.executeWithReceipt(intent, lvs[0], emptyProof, cd, sig, "", "");
+        }
+
+        (IPAER.PolicyLeaf[] memory leaves, bytes32 polRoot) = _defaultFourLeafPolicy();
+        bytes32 mApp = _registerR1Mandate(PK_R1_ROOT + 345, 6, STD_LOCKS, principalEOA, polRoot, 0x0f, _defaultGuard(500, 2_000), bytes32("M5-APP"));
+        vm.prank(address(vault));
+        usdc.approve(address(swapPool), 500e6);
+
+        bytes memory app400 = abi.encodeCall(IERC20Minimal.approve, (address(swapPool), 400e6));
+        IPAER.ActionIntent memory iOver = _mkIntent(mApp, 1, _genesisHead(mApp), address(usdc), 0, app400, 10e6, 0);
+        bytes32[] memory p3 = _policyProof(leaves, 3);
+        bytes memory sigOver = _signP256(PK_R1_ROOT + 345, _intentDigest(iOver), false);
+        vm.expectRevert(abi.encodeWithSelector(IPAER.OutflowExceedsIntentBound.selector, 400e6, 10e6));
+        paer.executeWithReceipt(iOver, leaves[3], p3, app400, sigOver, "", "");
+    }
+
+    function test_O1_ActiveMandateLookup_RotatedRootAndChildSync() public {
+        (IPAER.PolicyLeaf[] memory leaves, bytes32 polRoot) = _defaultFourLeafPolicy();
+        uint256 pkCur = PK_R1_ROOT + 360;
+        bytes32 root0 = _registerR1Mandate(pkCur, 6, STD_LOCKS, principalEOA, polRoot, 0x0f, _defaultGuard(500, 5_000), bytes32("O1-R0"));
+
+        IPAER.AttenuateParams memory pChild = IPAER.AttenuateParams({
+            parentMandateId: root0,
+            childAlg: 0x02,
+            childCfgFlags: STD_LOCKS,
+            childPkEncoded: _encodeP256PubKey(PK_R1_ROOT + 399),
+            childCounterparty: address(0),
+            childLeafMask: 0x02,
+            childGuard: _defaultGuard(500, 1_000),
+            salt: bytes32("O1-CHILD")
+        });
+        bytes32 child = paer.attenuateMandate(pChild, _signAttenuation(pkCur, 0, pChild));
+
+        bytes32 curRoot = root0;
+        for (uint256 r = 0; r < 16; ++r) {
+            uint256 nextPk = pkCur + 1;
+            curRoot = _rotateR1ToR1(curRoot, 0, pkCur, nextPk, bytes32(uint256(500 + r)));
+            pkCur = nextPk;
+        }
+        assertEq(paer.activeMandateOf(root0), curRoot);
+
+        bytes memory xfer100 = abi.encodeCall(IERC20Minimal.transfer, (supplierEOA, 100e6));
+        IPAER.ActionIntent memory ic = _mkIntent(child, 1, _genesisHead(child), address(usdc), 0, xfer100, 100e6, 0);
+        paer.executeWithReceipt(ic, leaves[1], _policyProof(leaves, 1), xfer100, _signP256(PK_R1_ROOT + 399, _intentDigest(ic), false), "", "");
+        assertEq(paer.getMandateState(curRoot).cumSpend, 100);
+    }
+
+    function test_M3_ERC8004_DuplicateRequestBlocked_AndAutoPausedShortWindowFailedSettle() public {
+        (, bytes32 polRoot) = _defaultFourLeafPolicy();
+        IPAER.MandateGuard memory g = _defaultGuard(100, 1_000);
+        g.maxBreaches = 0;
+
+        bytes32 mId = _registerR1Mandate(PK_R1_ROOT + 410, 6, STD_LOCKS, principalEOA, polRoot, 0x0f, g, bytes32("M3-8004"));
+        bytes32 h0 = _genesisHead(mId);
+        IPAER.ExecutionReceipt memory r1 = _buildReceipt(mId, 1, h0, keccak256("b1"), keccak256("d1"), 0, 0x02, 0x00, bytes32(0));
+        paer.anchorReceipt(r1, h0, _signP256(PK_R1_ROOT + 410, _receiptDigest(r1), false), "", "");
+        assertTrue((paer.getMandateState(mId).cfg & paer.FLAG_PAUSED()) != 0);
+
+        bytes32 req = keccak256("short-halted-breach-window");
+        validator8004.settleFailedCheckpoint(mId, 99, req, "ipfs://fail", "paer-v1");
+        (, uint8 score, , , ) = reg8004.records(req);
+        assertEq(score, 0);
+
+        vm.expectRevert(abi.encodeWithSelector(ERC8004ReceiptValidator.DuplicateRequest.selector, req));
+        validator8004.settleFailedCheckpoint(mId, 99, req, "ipfs://fail-dup", "paer-v1");
     }
 
     // =========================================================================
@@ -1822,7 +2026,7 @@ contract PAERTest is Test {
         uint8 daMode,
         bytes32 daCommitment
     ) internal pure returns (IPAER.ExecutionReceipt memory r) {
-        bytes32 head = keccak256(abi.encodePacked(prevHead, seq, intentHash, deltaHash, qSpend, status));
+        bytes32 head = keccak256(abi.encodePacked(bytes32(bytes12(prevHead)), seq, intentHash, deltaHash, qSpend, status));
         r = IPAER.ExecutionReceipt({
             mandateId: mandateId,
             seq: seq,
@@ -1843,13 +2047,33 @@ contract PAERTest is Test {
         uint256 effOut,
         uint256 retIn,
         uint64 qSpend
-    ) internal pure returns (bytes32) {
+    ) internal view returns (bytes32) {
         bytes32 dHash = keccak256(abi.encodePacked(leaf.target, sel, leaf.spendAsset, effOut, retIn, uint8(0x01)));
-        return keccak256(abi.encodePacked(intent.prevReceiptHead, intent.seq, intent.intentHash, dHash, qSpend, uint8(0x01)));
+        bytes32 sh = keccak256(
+            abi.encode(
+                paer.ACTION_INTENT_TYPEHASH(),
+                intent.mandateId,
+                intent.seq,
+                intent.prevReceiptHead,
+                intent.intentHash,
+                intent.target,
+                intent.callValue,
+                intent.calldataHash,
+                intent.maxRawOutflow,
+                intent.minRawReturn,
+                intent.daMode,
+                intent.daCommitment
+            )
+        );
+        return keccak256(abi.encodePacked(bytes32(bytes12(intent.prevReceiptHead)), intent.seq, sh, dHash, qSpend, uint8(0x01)));
+    }
+
+    function _rawGenesisHead(bytes32 mandateId) internal view returns (bytes32) {
+        return keccak256(abi.encodePacked("PAER_V1", block.chainid, address(paer), mandateId));
     }
 
     function _genesisHead(bytes32 mandateId) internal view returns (bytes32) {
-        return keccak256(abi.encodePacked("PAER_V1", block.chainid, address(paer), mandateId));
+        return bytes32(bytes12(_rawGenesisHead(mandateId)));
     }
 
     function _intentDigest(IPAER.ActionIntent memory a) internal view returns (bytes32) {

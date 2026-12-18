@@ -34,11 +34,10 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 
 ### 1. Mandate Identity, Curve-Agile Key Uniqueness, and Genesis Anchor
 
-Each mandate MUST be registered with signature scheme `alg` (`0x01` = `secp256k1`, `0x02` = `secp256r1`, `0x03` = `ERC-1271`), quantization exponent `scaleExp` ($0 \le 	ext{scaleExp} \le 18$, defining 1 quantized spend unit $= 10^{	ext{scaleExp}}$ raw asset units), configuration flags `cfgFlags`, encoded public key `agentPkEncoded`, `principal` address (an EOA or `IPAERSlashHook` bond vault), delegated `vault` address (`IPAERVault`), optional `counterparty` address, Merkle `policyRoot`, 256-bit `leafMask` (`leafMask != 0`), `MandateGuard`, and 32-byte `salt`:
+Each mandate MUST be registered with signature scheme `alg` (`0x01` = `secp256k1`, `0x02` = `secp256r1`, `0x03` = `ERC-1271`), default quantization exponent `scaleExp` ($0 \le \text{scaleExp} \le 31$, overridable per capability leaf via `leafFlags` bits `[4]`, `[8..12]`, and `[13..15]`), configuration flags `cfgFlags`, encoded public key `agentPkEncoded`, `principal` address (an EOA or `IPAERSlashHook` bond vault), delegated `vault` address (`IPAERVault`), optional `counterparty` address, Merkle `policyRoot`, 256-bit `leafMask` (`leafMask != 0`), `MandateGuard`, and 32-byte `salt`:
 
 - `alg == 0x01`: `agentPkEncoded` MUST be 20 bytes encoding a non-zero Ethereum address.
-- `alg == 0x02`: `agentPkEncoded` MUST be 64 bytes `(qx || qy)` satisfying $0 \le q_x, q_y < p_r$, $(q_x, q_y) 
-eq (0, 0)$, and $q_y^2 \equiv q_x^3 - 3q_x + b_r \pmod{p_r}$.
+- `alg == 0x02`: `agentPkEncoded` MUST be 64 bytes `(qx || qy)` satisfying $0 \le q_x, q_y < p_r$, $(q_x, q_y) \neq (0, 0)$, and $q_y^2 \equiv q_x^3 - 3q_x + b_r \pmod{p_r}$.
 - `alg == 0x03`: `agentPkEncoded` MUST be 20 bytes encoding a contract address with `code.length > 0`.
 
 To block fresh-salt budget resets and post-slashing key recycling, implementations MUST record `uniqueKeyId = keccak256(uint8(alg) || keccak256(agentPkEncoded))` across all registrations, attenuations, and rotations, and MUST revert with `AgentKeyAlreadyRegistered(uniqueKeyId)` if previously enrolled.
@@ -68,7 +67,7 @@ Quantitative thresholds (`MandateGuard`) SHOULD be packed into one immutable 256
 
 ### 3. Positional Capability Merkle Tree and Authority-Closure Rules
 
-Each authorized capability leaf `PolicyLeaf` ($0 \le 	ext{leafIdx} < 256$) MUST be domain-separated with leading byte `0x00` and folded positionally (`0x01 || left || right`) up to `policyRoot` ($d \le 8$):
+Each authorized capability leaf `PolicyLeaf` ($0 \le \text{leafIdx} < 256$) MUST be domain-separated with leading byte `0x00` and folded positionally (`0x01 || left || right`) up to `policyRoot` ($d \le 8$):
 
 ```text
 leafNode = keccak256(0x00 || uint16(leafIdx) || address(target) || bytes4(selector) || address(spendAsset) || address(returnAsset) || address(recipient) || uint64(leafMaxCap) || uint16(leafMinReturnBps) || uint16(leafFlags))
@@ -78,11 +77,12 @@ During synchronous execution (`executeWithReceipt` and `ERC7710ReceiptEnforcer`)
 
 1. **Active Bitmask & Self-Call Prohibition:** `((leafMask >> leaf.leafIdx) & 1) == 1`, `target == leaf.target`, `target != address(this)`, and `target != vault`.
 2. **Cross-Asset ETH Smuggling Guard:** If `leaf.spendAsset != address(0)`, `callValue` MUST equal `0`.
-3. **Indirect-Authority Lock (`FLAG_STRICT_INDIRECT_LOCK`):** When bit `15` of `cfg` is set, selectors `0x095ea7b3` (`approve`), `0x39509351` (`increaseAllowance`), `0xa22cb465` (`setApprovalForAll`), `0xd505accf` (`permit`), `0x87517c45` (`Permit2.approve`), `0x2b67b570` (`Permit2.permit`), and `0x30f28b7a` (`Permit2.permit`) MUST revert with `IndirectAuthorityBlocked(selector)` UNLESS `selector == 0x095ea7b3`, `(leaf.leafFlags & 0x0001) != 0` (`LEAF_ALLOW_BOUNDED_APPROVE`), `targetCalldata.length == 68`, `leaf.spendAsset == leaf.target`, `leaf.recipient != address(0)`, and the 32-byte ABI spender word has zero upper-96 bits and equals `leaf.recipient`.
+3. **Indirect-Authority Lock (`FLAG_STRICT_INDIRECT_LOCK`):** When bit `15` of `cfg` is set, all 16 standardized indirect-authority selectors — `0x095ea7b3` (`approve`), `0x39509351` (`increaseAllowance`), `0xa22cb465` (`setApprovalForAll`), `0xd505accf` (ERC-2612 `permit`), `0x8fcbaf0c` (DAI `permit`), `0x87517c45` (`Permit2.approve`), `0x2b67b570` / `0x2a2d80d1` (`Permit2.permit` single/batch), `0x30f28b7a` / `0xedd9444b` (`Permit2.permitTransferFrom` single/batch), `0x137c29fe` / `0xfe8ec1a7` (`Permit2.permitWitnessTransferFrom` single/batch), `0x558a7297` (ERC-6909 `setOperator`), `0x959b8c3f` (ERC-777 `authorizeOperator`), and `0xc04a8a10` / `0x0b52d558` (Aave V3 `approveDelegation` / `delegationWithSig`) — MUST revert with `IndirectAuthorityBlocked(selector)` UNLESS `selector == 0x095ea7b3`, `(leaf.leafFlags & 0x0001) != 0` (`LEAF_ALLOW_BOUNDED_APPROVE`), `targetCalldata.length == 68`, `leaf.spendAsset == leaf.target`, `leaf.recipient != address(0)`, the 32-byte ABI spender word has zero upper-96 bits and equals `leaf.recipient`, and the approved amount satisfies `amount <= intent.maxRawOutflow`.
 4. **Clean-Word Recipient Pinning (`LEAF_PIN_FIRST_ARG_ADDR`):** When `(leaf.leafFlags & 0x0004) != 0` and `leaf.recipient != address(0)`, `targetCalldata` MUST be at least 36 bytes, `(uint256(bytes32(targetCalldata[4:36])) >> 160) == 0`, and the decoded address MUST equal `leaf.recipient`.
 5. **EIP-1153 Effective Outflow & Ceiling Quantization:** Using `TSTORE`/`TLOAD` reentrancy and balance/allowance snapshots around the external vault call, realized effective outflow MUST be computed as:
-   $$\Delta v_{	ext{eff}} = \max(0, 	ext{bal}_{	ext{pre}} - 	ext{bal}_{	ext{post}}) + \max(0, 	ext{allow}_{	ext{post}} - 	ext{allow}_{	ext{pre}})$$
-   and quantized via ceiling division $q = \lceil \Delta v_{	ext{eff}} / 10^{	ext{scaleExp}} ceil$ (so non-zero dust transfers always debit $\ge 1$ unit). Verifiers MUST check $\Delta v_{	ext{eff}} \le 	ext{intent.maxRawOutflow}$, $\Delta r_{	ext{in}} \ge 	ext{intent.minRawReturn}$, $q \le \min(	ext{leaf.leafMaxCap}, 	ext{guard.maxPerAction})$, and $C_{k-1} + q \le 	ext{guard.maxCumSpend}$.
+   $$\Delta v_{\text{eff}} = \max(0, \text{bal}_{\text{pre}} - \text{bal}_{\text{post}}) + \max(0, \text{allow}_{\text{post}} - \text{allow}_{\text{pre}})$$
+   and quantized via ceiling division $q = \lceil \Delta v_{\text{eff}} / 10^{\text{scaleExp}} 
+ceil$ (so non-zero dust transfers always debit $\ge 1$ unit). Verifiers MUST check $\Delta v_{\text{eff}} \le \text{intent.maxRawOutflow}$, $\Delta r_{\text{in}} \ge \text{intent.minRawReturn}$, $q \le \min(\text{leaf.leafMaxCap}, \text{guard.maxPerAction})$, and $C_{k-1} + q \le \text{guard.maxCumSpend}$.
 
 ### 4. Monotone Sub-Agent Attenuation and Ancestor Spend Conservation
 
@@ -97,11 +97,12 @@ During synchronous execution (`executeWithReceipt` and `ERC7710ReceiptEnforcer`)
 
 ### 5. Rolling Receipt Chain and Canonical `EIP-712` Envelopes
 
-The `EIP-712` domain MUST use `name = "PAER"`, `version = "1"`, `chainId = block.chainid`, and `verifyingContract = address(this)`. At sequence $k = k_{	ext{prev}} + 1$, the rolling receipt head advances as:
+The `EIP-712` domain MUST use `name = "PAER"`, `version = "1"`, `chainId = block.chainid`, and `verifyingContract = address(this)`. At sequence $k = k_{\text{prev}} + 1$, the rolling receipt head advances as:
 
 ```text
-h_k = keccak256(h_{k-1} || uint64(k) || bytes32(intentHash) || bytes32(deltaHash) || uint64(quantizedSpend) || uint8(outcomeStatus))
+h_k = keccak256((bytes12(h_{k-1}) || 0^160) || uint64(k) || bytes32(intentDigest) || bytes32(deltaHash) || uint64(quantizedSpend) || uint8(outcomeStatus))
 ```
+where `prevReceiptHead` MUST equal `bytes32(head96)` (rejecting non-zero lower 160 bits with `InvalidReceiptHead`), and synchronous execution binds `intentDigest = structHash(ActionIntent)`.
 
 where synchronous commits bind `deltaHash = keccak256(address(target) || bytes4(sel) || address(spendAsset) || uint256(effOutflow) || uint256(retInflow) || uint8(0x01))`. Canonical primary typehashes are:
 
@@ -113,14 +114,15 @@ AgentKeyRotation(bytes32 oldMandateId,uint64 rotSeq,uint8 newAlg,bool newRehashS
 MandateRevocation(bytes32 mandateId,uint8 reasonCode,uint64 finalSeq)
 ```
 
-Signature verification MUST enforce canonical low-$s$ bounds ($0 < s \le \lfloor n / 2 floor$) for `0x01` and `0x02`, MUST check `callOk && returndatasize() == 32 && returnWord == 1` on `STATICCALL` to `0x100`, and MUST apply a `100,000`-gas `STATICCALL` cap for `0x03`.
+Signature verification MUST enforce canonical low-$s$ bounds ($0 < s \le \lfloor n / 2 
+floor$) for `0x01` and `0x02`, MUST check `callOk && returndatasize() == 32 && returnWord == 1` on `STATICCALL` to `0x100`, and MUST apply a `100,000`-gas `STATICCALL` cap for `0x03`.
 
 ### 6. Data-Availability Modes, Fraud Proofs, and Rotation
 
 - **DA Modes (`daMode`):** `0x00` (`daCommitment == 0`), `0x01` (`keccak256(daAux) == daCommitment`), `0x02` (`CIDv1` non-zero multihash), and `0x03` (`EIP-4844` `blobhash(uint8(daAux[0]))`, supporting both pre-bound `v_B` and late-bound `daCommitment == 0` wildcard emission in `ReceiptCommitted`).
 - **Stateless Fraud Proofs:**
   - `challengeReceiptEquivocation`: Convicts two valid signed `ExecutionReceipt` envelopes sharing `rotationRootOf(idA) == rotationRootOf(idB)` at the same `seq >= 1` whenever `idA != idB` (cross-rotation double-sign) or `structHashA != structHashB` (same-key split-view fork). Benign same-key fresh-nonce re-signatures (`idA == idB && structHashA == structHashB`) and concurrent sibling sub-agents (`rotationRootOf(idA) != rotationRootOf(idB)`) MUST NOT slash.
-  - `challengePolicyViolationReceipt`: Convicts a valid signed offchain `ExecutionReceipt` that violates `maxPerAction`, `maxCumSpend`, valid `outcomeStatus`, or `FLAG_ALLOW_ASYNC_ANCHOR`.
+  - `challengePolicyViolationReceipt`: Convicts a valid signed offchain `ExecutionReceipt` that violates `maxPerAction`, `maxCumSpend`, valid `outcomeStatus`, `FLAG_ALLOW_ASYNC_ANCHOR`, or stateful remaining live lineage/ancestor budget capacity (`rcpt.seq > liveSeq && liveCumSpend + rcpt.quantizedSpend > liveMaxCumSpend`).
   - Conviction MUST clear `active` and set `slashed = 1` across all members of `rootMandateOf` strictly once, and invoke `IPAERSlashHook(principal).onMandateSlashed(...)` capped at `150,000` gas if `principal` is a contract.
 - **Dual-Signed Key Rotation (`rotateAgentKey`):** MUST verify signatures from BOTH outgoing and incoming agent keys over `AgentKeyRotation`, freeze `oldMandateId` (`active = 0`, `rotated = 1`), preserve `(head96, seq, cumSpend, breachCount)`, `rootMandateOf`, `rotationRootOf`, `parentOf`, and security lock flags, and record `successorOf[oldMandateId] = newMandateId`.
 

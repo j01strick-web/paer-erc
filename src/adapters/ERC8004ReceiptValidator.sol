@@ -32,8 +32,10 @@ contract ERC8004ReceiptValidator {
 
     /// @notice Keyed by `paer.rotationRootOf(mandateId)` so checkpoints persist seamlessly across key rotations.
     mapping(bytes32 => ValidationCheckpoint) public lastCheckpoint;
+    mapping(bytes32 => bool) public settledRequests;
 
     error InvalidValidatorConfig();
+    error DuplicateRequest(bytes32 requestHash);
     error MandateNotLiveTip(bytes32 mandateId, uint32 cfg);
     error InsufficientWindowActions(bytes32 rotationRootId, uint40 deltaActions, uint40 minRequired);
     error WindowExceedsMaxActions(bytes32 rotationRootId, uint40 deltaActions, uint64 maxAllowed);
@@ -94,6 +96,8 @@ contract ERC8004ReceiptValidator {
         string calldata responseURI,
         string calldata tag
     ) external returns (uint8 score, bytes32 evidenceHash) {
+        if (settledRequests[requestHash]) revert DuplicateRequest(requestHash);
+
         bytes32 rotRoot = paer.rotationRootOf(activeMandateId);
         bytes32 famRoot = paer.rootMandateOf(activeMandateId);
         IPAER.PackedMandateState memory s = paer.getMandateState(activeMandateId);
@@ -116,8 +120,8 @@ contract ERC8004ReceiptValidator {
             revert WindowExceedsMaxActions(rotRoot, dSeq, maxWindowActions);
         }
 
-        uint64 dSpend  = s.cumSpend - cp.cumSpend;
-        uint24 dBreach = s.breachCount - cp.breaches;
+        uint64 dSpend  = s.cumSpend >= cp.cumSpend ? (s.cumSpend - cp.cumSpend) : 0;
+        uint24 dBreach = s.breachCount >= cp.breaches ? (s.breachCount - cp.breaches) : 0;
         uint256 breachBps = (uint256(dBreach) * 10_000) / uint256(dSeq);
         if (breachBps > maxBreachBps) {
             revert WindowBreachRateExceeded(rotRoot, breachBps, maxBreachBps);
@@ -132,6 +136,7 @@ contract ERC8004ReceiptValidator {
             passedWindows: cp.passedWindows + 1,
             slashSettled: cp.slashSettled
         });
+        settledRequests[requestHash] = true;
 
         evidenceHash = keccak256(
             abi.encode(
@@ -173,6 +178,8 @@ contract ERC8004ReceiptValidator {
         string calldata responseURI,
         string calldata tag
     ) external returns (bytes32 evidenceHash) {
+        if (settledRequests[requestHash]) revert DuplicateRequest(requestHash);
+
         bytes32 rotRoot = paer.rotationRootOf(activeMandateId);
         bytes32 famRoot = paer.rootMandateOf(activeMandateId);
         IPAER.PackedMandateState memory s = paer.getMandateState(activeMandateId);
@@ -182,12 +189,14 @@ contract ERC8004ReceiptValidator {
         }
 
         ValidationCheckpoint memory cp = lastCheckpoint[rotRoot];
-        bool isSlashed = (s.cfg & FLAG_SLASHED) != 0;
+        uint32 rootCfg = paer.getMandateState(paer.activeMandateOf(famRoot)).cfg;
+        bool isSlashed = ((s.cfg | rootCfg) & FLAG_SLASHED) != 0;
 
         if (isSlashed) {
             if (cp.slashSettled) revert SlashedWindowAlreadySettled(rotRoot);
         } else {
-            if (s.seq <= cp.seq || (s.seq - cp.seq) < minWindowActions) {
+            bool haltedOrRevoked = ((s.cfg & FLAG_PAUSED) != 0) || ((s.cfg & FLAG_ACTIVE) == 0);
+            if (s.seq <= cp.seq || (!haltedOrRevoked && (s.seq - cp.seq) < minWindowActions)) {
                 revert InsufficientWindowActions(
                     rotRoot,
                     s.seq > cp.seq ? (s.seq - cp.seq) : 0,
@@ -195,7 +204,7 @@ contract ERC8004ReceiptValidator {
                 );
             }
             uint40 dSeq = s.seq - cp.seq;
-            uint24 dBreach = s.breachCount - cp.breaches;
+            uint24 dBreach = s.breachCount >= cp.breaches ? (s.breachCount - cp.breaches) : 0;
             uint256 breachBps = (uint256(dBreach) * 10_000) / uint256(dSeq);
             bool overWindow = (maxWindowActions != 0 && uint64(dSeq) > maxWindowActions);
             if (!overWindow && breachBps <= maxBreachBps) {
@@ -212,6 +221,7 @@ contract ERC8004ReceiptValidator {
             passedWindows: cp.passedWindows,
             slashSettled: cp.slashSettled || isSlashed
         });
+        settledRequests[requestHash] = true;
 
         evidenceHash = keccak256(
             abi.encode(

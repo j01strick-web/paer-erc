@@ -63,15 +63,16 @@ interface IPAER {
         address returnAsset;      // Expected inflow ERC-20 token (0xEeee..EEeE = native ETH, address(0) = none)
         address recipient;        // Pinned recipient/spender (address(0) = unconstrained)
         uint64  leafMaxCap;       // Capability-specific quantized spend cap (<= maxPerAction)
-        uint16  leafMinReturnBps; // Capability-specific par return floor in bps
-        uint16  leafFlags;        // [0]=allowBoundedApprove,[1]=requireReturn,[2]=pinFirstArgAddr,[3]=enforceParBps
+        uint16  leafMinReturnBps; // Capability-specific par return floor in bps (same-decimal pairs)
+        uint16  leafFlags;        // [0]=allowBoundedApprove,[1]=requireReturn,[2]=pinFirstArgAddr,[3]=enforceParBps,
+                                  // [4]=customLeafScale,[8..12]=leafScaleExp(0..31),[13..15]=leafWeightMinusOne(1..8x)
     }
 
     /// @notice Pre-execution intent signed by an agent for synchronous `executeWithReceipt` calls.
     struct ActionIntent {
         bytes32 mandateId;        // Domain-separated mandate identifier
         uint64  seq;              // Strictly monotonic sequence index (k = k_prev + 1)
-        bytes32 prevReceiptHead;  // Full 256-bit predecessor receipt chain head h_{k-1}
+        bytes32 prevReceiptHead;  // Canonical zero-padded 96-bit predecessor head (bytes32(head96) = tilde_h_{k-1} || 0^160)
         bytes32 intentHash;       // Digest of offchain prompt, MCP tool call, or solver intent context
         address target;           // Must match PolicyLeaf.target
         uint256 callValue;        // Native ETH value to forward
@@ -86,7 +87,7 @@ interface IPAER {
     struct ExecutionReceipt {
         bytes32 mandateId;        // Domain-separated mandate identifier
         uint64  seq;              // Strictly monotonic sequence index (k = k_prev + 1)
-        bytes32 receiptHead;      // Rolling chain head h_k = Keccak256(h_{k-1} || seq || intentHash || deltaHash || qSpend || status)
+        bytes32 receiptHead;      // Rolling chain head h_k = Keccak256((tilde_h_{k-1}||0^160) || seq || intentDigest || deltaHash || qSpend || status)
         bytes32 intentHash;       // Digest of offchain prompt, MCP tool call, or x402 payment request
         bytes32 deltaHash;        // Keccak256(target || selector || spendAsset || effOutflow || retInflow || status)
         uint64  quantizedSpend;   // Ceiling-quantized spend debited at sequence k
@@ -311,6 +312,7 @@ interface IPAER {
     function getActiveContext() external view returns (ActiveContext memory);
     function rootMandateOf(bytes32 mandateId) external view returns (bytes32);
     function rotationRootOf(bytes32 mandateId) external view returns (bytes32);
+    function activeMandateOf(bytes32 mandateId) external view returns (bytes32);
     function parentOf(bytes32 mandateId) external view returns (bytes32);
     function predecessorOf(bytes32 mandateId) external view returns (bytes32);
     function successorOf(bytes32 mandateId) external view returns (bytes32);

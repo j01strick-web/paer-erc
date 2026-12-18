@@ -101,9 +101,9 @@ Instantiated in `test_WorkedVector_AutonomousSession_N4` (`PK_R1_ROOT = 0x504145
 | `mandateId` ($\mathsf{id}_{\mathcal{M}}$) | `0x4bdfdd30208aae8d506343e3fb5a9cc7d82e77d038b0af5cb8cb23e4664ff921` |
 | `policyRoot` ($\mathsf{R}_{\mathcal{P}}$) | `0x1cbc73620f11d0b2eafcc0685946a64e0a787d7ce456efa7dd8e9d1cce9e6312` |
 | Genesis head ($h_0$) | `0x163b2122249ff1bb254252d75e6c5155c471c8f6879864c4d29a671129e3d0cc` |
-| Step-1 sync head ($h_1$) | `0x1f6e6d62603bdf7f172253f29ee75f7939ee00f5feff295c7ad8423a215296f2` |
-| Terminal step-4 head ($h_4$) | `0x5e000752dd674a744b580527080890bde57ab8b4601d970774b35bcf3858d502` |
-| Step-4 `EIP-712` digest ($\zeta_4$) | `0xbd1fbf56e31fdc069c59a8c313a3a3e063e337b9cb9ec66350f78b0b252235ed` |
+| Step-1 sync head ($h_1$) | `0x563ec5bb1a1864994a1d1fc5a93dc76e4b228026f7efd72a86d0d6344b72e7e5` |
+| Terminal step-4 head ($h_4$) | `0x20b8dd4641dd8904ed6ec427d5c21a129efddde79058291653b65ad32fc2355c` |
+| Step-4 `EIP-712` digest ($\zeta_4$) | `0x31ea06cafebd881844878b71bee87ecd18ee2dcdd118c962c686092449561a7d` |
 
 ---
 
@@ -125,8 +125,8 @@ paer-erc/
 │       ├── ERC7710ReceiptEnforcer.sol        # Rotation-safe CompactIntent ICaveatEnforcer for EIP-7702 / ERC-7710
 │       └── ERC8004ReceiptValidator.sol       # Sybil-resistant ERC-8004 ValidationRegistry checkpoint bridge
 ├── test/
-│   ├── PAER.t.sol                            # 24 conformance, A1-A4 adversarial, IDESTA gate, N=4 vector & 3,000-run fuzz tests
-│   └── PAERBench.t.sol                       # 22 isolated cold-storage L1 benchmarks (incl. 5-enforcer 7710 & O(M) baselines)
+│   ├── PAER.t.sol                            # 30 conformance, A1-A4 + M1-M5 hardening, IDESTA gate, N=4 vector & 3,000-run fuzz tests
+│   └── PAERBench.t.sol                       # 23 isolated cold-storage L1 benchmarks (incl. 5-enforcer 7710, O(M) & minimal O(1) baselines)
 └── scripts/
     └── bench_sim.py                          # 30,000-action 3-regime sweep + 2,000 live Keccak-256/P-256 trials + Osaka/Glam model
 ```

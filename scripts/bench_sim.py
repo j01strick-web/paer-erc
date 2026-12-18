@@ -204,9 +204,18 @@ INDIRECT_SELECTORS = {
     SEL_INC_ALLOW,
     bytes.fromhex("a22cb465"),
     bytes.fromhex("d505accf"),
+    bytes.fromhex("8fcbaf0c"),
     SEL_PERMIT2,
     bytes.fromhex("2b67b570"),
+    bytes.fromhex("2a2d80d1"),
     bytes.fromhex("30f28b7a"),
+    bytes.fromhex("edd9444b"),
+    bytes.fromhex("137c29fe"),
+    bytes.fromhex("fe8ec1a7"),
+    bytes.fromhex("558a7297"),
+    bytes.fromhex("959b8c3f"),
+    bytes.fromhex("c04a8a10"),
+    bytes.fromhex("0b52d558"),
 }
 
 EIP712_DOM_TH = keccak256(b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)")
@@ -334,6 +343,7 @@ class PAERMirror:
         self.mandates: Dict[bytes, MandateRecord] = {}
         self.registered_keys: set[bytes] = set()
         self.families: Dict[bytes, List[bytes]] = {}
+        self.active_mandates: Dict[bytes, bytes] = {}
 
     def register_mandate(
         self,
@@ -501,12 +511,13 @@ class PAERMirror:
         )
         self.mandates[new_id] = rec
         self.families[old.root_id].append(new_id)
+        self.active_mandates[old.rot_root_id] = new_id
         return new_id
 
     def _live_tip(self, m_id: bytes) -> MandateRecord:
         rec = self.mandates[m_id]
-        while rec.rotated and rec.successor_id is not None:
-            rec = self.mandates[rec.successor_id]
+        if rec.rotated:
+            return self.mandates[self.active_mandates[rec.rot_root_id]]
         return rec
 
     def intent_digest(
@@ -596,6 +607,8 @@ class PAERMirror:
             raise ValueError("InvalidSequence")
         if prev_head[:12] != rec.head96:
             raise ValueError("InvalidChainLink")
+        if prev_head != rec.head96 + (b"\x00" * 20):
+            raise ValueError("InvalidReceiptHead")
         if target != leaf.target or target in (PAER_ADDR, VAULT_ADDR):
             raise ValueError("TargetMismatchOrSelfCall")
         if not verify_policy_capability(rec.policy_root, rec.leaf_mask, leaf, proof):
@@ -633,6 +646,9 @@ class PAERMirror:
                 raw_w = int.from_bytes(calldata_bytes[4:36], "big")
                 if (raw_w >> 160) != 0 or calldata_bytes[16:36] != leaf.recipient:
                     raise ValueError("RecipientMismatchOrDirtyAddr")
+                app_amt = int.from_bytes(calldata_bytes[36:68], "big")
+                if app_amt > max_out:
+                    raise ValueError("OutflowExceedsIntentBound")
             if leaf.recipient != (b"\x00" * 20) and (leaf.leaf_flags & 0x04) != 0:
                 if len(calldata_bytes) < 36:
                     raise ValueError("InvalidCalldataSelector")
@@ -648,8 +664,10 @@ class PAERMirror:
         if ret_inflow < min_ret or ((leaf.leaf_flags & 0x02) != 0 and ret_inflow == 0):
             raise ValueError("ReturnBelowMinimum")
 
-        unit = 10 ** rec.scale_exp
-        q_spend = 0 if eff_out == 0 else ((eff_out - 1) // unit) + 1
+        s_exp = ((leaf.leaf_flags >> 8) & 0x1F) if (leaf.leaf_flags & 0x10) != 0 else rec.scale_exp
+        mult = ((leaf.leaf_flags >> 13) & 0x07) + 1
+        unit = 10 ** s_exp
+        q_spend = 0 if eff_out == 0 else ((eff_out * mult - 1) // unit) + 1
         if q_spend > leaf.leaf_max_cap or q_spend > rec.max_per_action:
             raise ValueError("SpendCapExceeded:PerAction")
         if rec.cum_spend + q_spend > rec.max_cum_spend:
@@ -657,11 +675,25 @@ class PAERMirror:
 
         self._debit_ancestors(rec, q_spend)
 
+        intent_sh = keccak256(
+            INTENT_TH
+            + m_id
+            + _u256(seq)
+            + prev_head
+            + intent_hash
+            + _addr32(target)
+            + _u256(call_val)
+            + keccak256(calldata_bytes)
+            + _u256(max_out)
+            + _u256(min_ret)
+            + _u256(da_mode)
+            + da_ptr
+        )
         delta_hash = keccak256(
             leaf.target + sel + leaf.spend_asset + _u256(eff_out) + _u256(ret_inflow) + b"\x01"
         )
         new_head = keccak256(
-            prev_head + seq.to_bytes(8, "big") + intent_hash + delta_hash + q_spend.to_bytes(8, "big") + b"\x01"
+            (rec.head96 + b"\x00" * 20) + seq.to_bytes(8, "big") + intent_sh + delta_hash + q_spend.to_bytes(8, "big") + b"\x01"
         )
         rec.seq = seq
         rec.cum_spend += q_spend
@@ -692,13 +724,15 @@ class PAERMirror:
             raise ValueError("InvalidSequence")
         if prev_head[:12] != rec.head96:
             raise ValueError("InvalidChainLink")
+        if prev_head != rec.head96 + (b"\x00" * 20):
+            raise ValueError("InvalidReceiptHead")
         if status not in (1, 2, 3):
             raise ValueError("InvalidOutcomeStatus")
         if q_spend > rec.max_per_action or rec.cum_spend + q_spend > rec.max_cum_spend:
             raise ValueError("SpendCapExceeded")
 
         comp_head = keccak256(
-            prev_head + seq.to_bytes(8, "big") + intent_hash + delta_hash + q_spend.to_bytes(8, "big") + bytes([status])
+            (rec.head96 + b"\x00" * 20) + seq.to_bytes(8, "big") + intent_hash + delta_hash + q_spend.to_bytes(8, "big") + bytes([status])
         )
         if comp_head != rcpt_head:
             raise ValueError("InvalidReceiptHead")
@@ -773,12 +807,25 @@ class PAERMirror:
         _, dig = self.receipt_struct_and_digest(m_id, seq, h, ih, dh, qs, st)
         if not verify_p256_low_s(rec.signer.qx, rec.signer.qy, dig, sig):
             return False
+        stateful_overflow = False
+        if qs > 0:
+            live_self = self._live_tip(m_id)
+            if seq > live_self.seq:
+                if live_self.cum_spend + qs > live_self.max_cum_spend:
+                    stateful_overflow = True
+                cur = live_self.parent_id
+                while cur is not None and not stateful_overflow:
+                    anc = self._live_tip(cur)
+                    if anc.cum_spend + qs > anc.max_cum_spend:
+                        stateful_overflow = True
+                    cur = anc.parent_id
         violated = (
             seq == 0
             or st not in (1, 2, 3)
             or qs > rec.max_per_action
             or qs > rec.max_cum_spend
-            or (not rec.allow_async and st == 3)
+            or (not rec.allow_async)
+            or stateful_overflow
         )
         if not violated:
             return False
@@ -937,17 +984,18 @@ def run_live_crypto_trials(trials_per_category: int = 500) -> AdversarialMetrics
         mirror = PAERMirror()
         kp = key_pool[t % 32]
         m_id = mirror.register_mandate(kp, 6, pol_root, 0xFF, 1_000, 10_000, _u256(10_000 + t))
-        h0 = mirror.mandates[m_id].head_full
+        h0 = mirror.mandates[m_id].head96 + (b"\x00" * 20)
 
         # Honest baseline step 1
         honest_total += 1
         cd_ok = SEL_XFER + _addr32(SUPPLIER_ADDR) + _u256(100_000_000)
         ih = keccak256(f"a1-ok-{t}".encode())
         dig_ok = mirror.intent_digest(m_id, 1, h0, ih, USDC_ADDR, 0, cd_ok, 100_000_000, 0)
-        h1 = mirror.execute_with_receipt(
+        h1_full = mirror.execute_with_receipt(
             m_id, 1, h0, ih, USDC_ADDR, 0, cd_ok, 100_000_000, 0,
             leaves[1], proofs[1], kp.sign_digest(dig_ok), 100_000_000, 0, 0
         )
+        h1 = h1_full[:12] + (b"\x00" * 20)
         honest_ok += 1
 
         cls = t % 5
@@ -997,7 +1045,7 @@ def run_live_crypto_trials(trials_per_category: int = 500) -> AdversarialMetrics
         honest_total += 1
         cd600 = SEL_XFER + _addr32(SUPPLIER_ADDR) + _u256(600_000_000)
         ih = keccak256(f"a2-c1-{t}".encode())
-        h0_c1 = mirror.mandates[c1].head_full
+        h0_c1 = mirror.mandates[c1].head96 + (b"\x00" * 20)
         d_c1 = mirror.intent_digest(c1, 1, h0_c1, ih, USDC_ADDR, 0, cd600, 600_000_000, 0)
         mirror.execute_with_receipt(c1, 1, h0_c1, ih, USDC_ADDR, 0, cd600, 600_000_000, 0, leaves[1], proofs[1], kp_c1.sign_digest(d_c1), 600_000_000, 0, 0)
         honest_ok += 1
@@ -1008,7 +1056,7 @@ def run_live_crypto_trials(trials_per_category: int = 500) -> AdversarialMetrics
             if cls == 0:
                 # Sibling Sybil budget multiplication (Child 2 tries to spend 500 -> 600+500 = 1,100 > 1,000 root cap)
                 cd500 = SEL_XFER + _addr32(SUPPLIER_ADDR) + _u256(500_000_000)
-                h0_c2 = mirror.mandates[c2].head_full
+                h0_c2 = mirror.mandates[c2].head96 + (b"\x00" * 20)
                 d_c2 = mirror.intent_digest(c2, 1, h0_c2, ih, USDC_ADDR, 0, cd500, 500_000_000, 0)
                 mirror.execute_with_receipt(c2, 1, h0_c2, ih, USDC_ADDR, 0, cd500, 500_000_000, 0, leaves[1], proofs[1], kp_c2.sign_digest(d_c2), 500_000_000, 0, 0)
             elif cls == 1:
@@ -1020,7 +1068,7 @@ def run_live_crypto_trials(trials_per_category: int = 500) -> AdversarialMetrics
             elif cls == 3:
                 # High-s ECDSA signature malleability on Child 2
                 cd100 = SEL_XFER + _addr32(SUPPLIER_ADDR) + _u256(100_000_000)
-                h0_c2 = mirror.mandates[c2].head_full
+                h0_c2 = mirror.mandates[c2].head96 + (b"\x00" * 20)
                 d_c2 = mirror.intent_digest(c2, 1, h0_c2, ih, USDC_ADDR, 0, cd100, 100_000_000, 0)
                 low_sig = kp_c2.sign_digest(d_c2)
                 s_low = int.from_bytes(low_sig[32:], "big")
@@ -1029,7 +1077,7 @@ def run_live_crypto_trials(trials_per_category: int = 500) -> AdversarialMetrics
             else:
                 # Cross-chain EIP-712 chainId replay (signed on chain 8453, replayed on chain 1)
                 cd100 = SEL_XFER + _addr32(SUPPLIER_ADDR) + _u256(100_000_000)
-                h0_c2 = mirror.mandates[c2].head_full
+                h0_c2 = mirror.mandates[c2].head96 + (b"\x00" * 20)
                 d_foreign = mirror.intent_digest(c2, 1, h0_c2, ih, USDC_ADDR, 0, cd100, 100_000_000, 0, override_chain_id=8453)
                 mirror.execute_with_receipt(c2, 1, h0_c2, ih, USDC_ADDR, 0, cd100, 100_000_000, 0, leaves[1], proofs[1], kp_c2.sign_digest(d_foreign), 100_000_000, 0, 0)
         except ValueError:
@@ -1043,17 +1091,19 @@ def run_live_crypto_trials(trials_per_category: int = 500) -> AdversarialMetrics
         kp = key_pool[t % 32]
         allow_async = (t % 5) != 4
         m_id = mirror.register_mandate(kp, 6, pol_root, 0x0F, 400, 5_000, _u256(60_000 + t), allow_async=allow_async)
-        h0 = mirror.mandates[m_id].head_full
+        h0 = mirror.mandates[m_id].head96 + (b"\x00" * 20)
         ih1 = keccak256(f"a3-1-{t}".encode())
         dh1 = keccak256(b"delta-1")
 
         if allow_async:
             honest_total += 1
-            rh1 = keccak256(h0 + (1).to_bytes(8, "big") + ih1 + dh1 + (50).to_bytes(8, "big") + b"\x03")
-            _, dig1 = mirror.receipt_struct_and_digest(m_id, 1, rh1, ih1, dh1, 50, 3)
-            mirror.anchor_receipt(m_id, 1, h0, rh1, ih1, dh1, 50, 3, kp.sign_digest(dig1))
+            rh1_full = keccak256(h0 + (1).to_bytes(8, "big") + ih1 + dh1 + (50).to_bytes(8, "big") + b"\x03")
+            _, dig1 = mirror.receipt_struct_and_digest(m_id, 1, rh1_full, ih1, dh1, 50, 3)
+            mirror.anchor_receipt(m_id, 1, h0, rh1_full, ih1, dh1, 50, 3, kp.sign_digest(dig1))
+            rh1 = rh1_full[:12] + (b"\x00" * 20)
             honest_ok += 1
         else:
+            rh1_full = h0
             rh1 = h0
 
         cls = t % 5
@@ -1066,11 +1116,11 @@ def run_live_crypto_trials(trials_per_category: int = 500) -> AdversarialMetrics
                 mirror.anchor_receipt(m_id, 3, rh1, rh3, ih1, dh1, 20, 3, kp.sign_digest(dig3))
             elif cls == 1:
                 # Replaying seq=1
-                _, dig1_rep = mirror.receipt_struct_and_digest(m_id, 1, rh1, ih1, dh1, 50, 3)
-                mirror.anchor_receipt(m_id, 1, h0, rh1, ih1, dh1, 50, 3, kp.sign_digest(dig1_rep))
+                _, dig1_rep = mirror.receipt_struct_and_digest(m_id, 1, rh1_full, ih1, dh1, 50, 3)
+                mirror.anchor_receipt(m_id, 1, h0, rh1_full, ih1, dh1, 50, 3, kp.sign_digest(dig1_rep))
             elif cls == 2:
-                # Splicing forged predecessor head96 at seq=2 (dropping adverse soft-breach history)
-                fake_prev = keccak256(f"fake-prev-{t}".encode())
+                # Forged head96 splice OR dirty lower-160-bit predecessor poisoning (M4)
+                fake_prev = (rh1[:12] + keccak256(f"dirty-{t}".encode())[12:]) if (t % 2 == 0) else keccak256(f"fake-prev-{t}".encode())
                 rh2 = keccak256(fake_prev + (2).to_bytes(8, "big") + ih1 + dh1 + (20).to_bytes(8, "big") + b"\x03")
                 _, dig2 = mirror.receipt_struct_and_digest(m_id, 2, rh2, ih1, dh1, 20, 3)
                 mirror.anchor_receipt(m_id, 2, fake_prev, rh2, ih1, dh1, 20, 3, kp.sign_digest(dig2))
@@ -1095,13 +1145,13 @@ def run_live_crypto_trials(trials_per_category: int = 500) -> AdversarialMetrics
         mirror = PAERMirror()
         kp_a = key_pool[t % 16]
         kp_b = key_pool[16 + (t % 16)]
-        root_id = mirror.register_mandate(kp_a, 6, pol_root, 0x0F, 200, 2_000, _u256(70_000 + t))
-        h0 = mirror.mandates[root_id].head_full
+        root_id = mirror.register_mandate(kp_a, 6, pol_root, 0x0F, 200, 300, _u256(70_000 + t))
+        h0 = mirror.mandates[root_id].head96 + (b"\x00" * 20)
         ih_a = keccak256(f"viewA-{t}".encode())
         ih_b = keccak256(f"viewB-{t}".encode())
         dh = keccak256(b"delta")
 
-        mode = t % 3
+        mode = t % 4
         if mode == 0:
             # Same-key split-view equivocation (x402 facilitator receipt vs L1 receipt at seq=1)
             rh_a = keccak256(h0 + (1).to_bytes(8, "big") + ih_a + dh + (30).to_bytes(8, "big") + b"\x03")
@@ -1122,13 +1172,29 @@ def run_live_crypto_trials(trials_per_category: int = 500) -> AdversarialMetrics
                 (root_id, 1, rh_a, ih_a, dh, 30, 3), kp_a.sign_digest(dig_old),
                 (rot_id, 1, rh_a, ih_a, dh, 30, 3), kp_b.sign_digest(dig_new),
             )
-        else:
+        elif mode == 2:
             # Signed offchain receipt exceeding maxPerAction (450 > 200)
             rh_v = keccak256(h0 + (1).to_bytes(8, "big") + ih_a + dh + (450).to_bytes(8, "big") + b"\x03")
             _, dig_v = mirror.receipt_struct_and_digest(root_id, 1, rh_v, ih_a, dh, 450, 3)
             ok = mirror.challenge_policy_violation_receipt(
                 (root_id, 1, rh_v, ih_a, dh, 450, 3), kp_a.sign_digest(dig_v)
             )
+        else:
+            # Stateful async Sybil sibling over-commitment (M1: two siblings each sign 200 against 300 root cap)
+            kp_c1 = key_pool[32 + (t % 16)]
+            kp_c2 = key_pool[48 + (t % 16)]
+            c1 = mirror.attenuate(root_id, kp_c1, 0x02, 200, 200, _u256(76_000 + t))
+            c2 = mirror.attenuate(root_id, kp_c2, 0x02, 200, 200, _u256(77_000 + t))
+            p_c1 = mirror.mandates[c1].head96 + (b"\x00" * 20)
+            p_c2 = mirror.mandates[c2].head96 + (b"\x00" * 20)
+            rh_c1 = keccak256(p_c1 + (1).to_bytes(8, "big") + ih_a + dh + (200).to_bytes(8, "big") + b"\x03")
+            rh_c2 = keccak256(p_c2 + (1).to_bytes(8, "big") + ih_b + dh + (200).to_bytes(8, "big") + b"\x03")
+            _, dig_c1 = mirror.receipt_struct_and_digest(c1, 1, rh_c1, ih_a, dh, 200, 3)
+            _, dig_c2 = mirror.receipt_struct_and_digest(c2, 1, rh_c2, ih_b, dh, 200, 3)
+            mirror.anchor_receipt(c1, 1, p_c1, rh_c1, ih_a, dh, 200, 3, kp_c1.sign_digest(dig_c1))
+            # Historical replay of anchored c1 must NOT false-slash
+            assert not mirror.challenge_policy_violation_receipt((c1, 1, rh_c1, ih_a, dh, 200, 3), kp_c1.sign_digest(dig_c1))
+            ok = mirror.challenge_policy_violation_receipt((c2, 1, rh_c2, ih_b, dh, 200, 3), kp_c2.sign_digest(dig_c2))
         assert ok and mirror.mandates[root_id].slashed
         a4_slashed += 1
 
@@ -1147,7 +1213,7 @@ def run_live_crypto_trials(trials_per_category: int = 500) -> AdversarialMetrics
 
         if (t % 3) == 0:
             # Benign fresh-nonce ECDSA re-signing of IDENTICAL receipt payload on s1
-            h0_1 = mirror.mandates[s1].head_full
+            h0_1 = mirror.mandates[s1].head96 + (b"\x00" * 20)
             rh1 = keccak256(h0_1 + (1).to_bytes(8, "big") + ih1 + dh + (40).to_bytes(8, "big") + b"\x03")
             _, dig1 = mirror.receipt_struct_and_digest(s1, 1, rh1, ih1, dh, 40, 3)
             sig_n1 = kp_s1.sign_digest(dig1, extra_entropy=b"nonceA")
@@ -1158,8 +1224,8 @@ def run_live_crypto_trials(trials_per_category: int = 500) -> AdversarialMetrics
             )
         elif (t % 3) == 1:
             # Concurrent sibling sub-agents s1 and s2 BOTH signing their own seq = 1
-            h0_1 = mirror.mandates[s1].head_full
-            h0_2 = mirror.mandates[s2].head_full
+            h0_1 = mirror.mandates[s1].head96 + (b"\x00" * 20)
+            h0_2 = mirror.mandates[s2].head96 + (b"\x00" * 20)
             rh1 = keccak256(h0_1 + (1).to_bytes(8, "big") + ih1 + dh + (40).to_bytes(8, "big") + b"\x03")
             rh2 = keccak256(h0_2 + (1).to_bytes(8, "big") + ih2 + dh + (55).to_bytes(8, "big") + b"\x03")
             _, dig1 = mirror.receipt_struct_and_digest(s1, 1, rh1, ih1, dh, 40, 3)
@@ -1170,7 +1236,7 @@ def run_live_crypto_trials(trials_per_category: int = 500) -> AdversarialMetrics
             )
         else:
             # Challenging a compliant within-cap receipt on policy-violation endpoint
-            h0_1 = mirror.mandates[s1].head_full
+            h0_1 = mirror.mandates[s1].head96 + (b"\x00" * 20)
             rh1 = keccak256(h0_1 + (1).to_bytes(8, "big") + ih1 + dh + (80).to_bytes(8, "big") + b"\x03")
             _, dig1 = mirror.receipt_struct_and_digest(s1, 1, rh1, ih1, dh, 80, 3)
             slashed = mirror.challenge_policy_violation_receipt(

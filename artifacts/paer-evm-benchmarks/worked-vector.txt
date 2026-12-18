@@ -1,0 +1,21 @@
+No files changed, compilation skipped
+
+Ran 1 test for test/PAER.t.sol:PAERTest
+[PASS] test_WorkedVector_AutonomousSession_N4() (gas: 773117)
+Logs:
+  PAER_WORKED_MANDATE_ID:
+  0x4bdfdd30208aae8d506343e3fb5a9cc7d82e77d038b0af5cb8cb23e4664ff921
+  PAER_WORKED_POLICY_ROOT:
+  0x1cbc73620f11d0b2eafcc0685946a64e0a787d7ce456efa7dd8e9d1cce9e6312
+  PAER_WORKED_H0:
+  0x163b2122249ff1bb254252d75e6c5155c471c8f6879864c4d29a671129e3d0cc
+  PAER_WORKED_H1:
+  0x1f6e6d62603bdf7f172253f29ee75f7939ee00f5feff295c7ad8423a215296f2
+  PAER_WORKED_H4:
+  0x5e000752dd674a744b580527080890bde57ab8b4601d970774b35bcf3858d502
+  PAER_WORKED_ZETA4:
+  0xbd1fbf56e31fdc069c59a8c313a3a3e063e337b9cb9ec66350f78b0b252235ed
+
+Suite result: ok. 1 passed; 0 failed; 0 skipped; finished in 8.04ms (4.83ms CPU time)
+
+Ran 1 test suite in 9.30ms (8.04ms CPU time): 1 tests passed, 0 failed, 0 skipped (1 total tests)

@@ -39,23 +39,33 @@ contract PAER is IPAER {
     uint16 internal constant LEAF_REQUIRE_RETURN        = 0x0002;
     uint16 internal constant LEAF_PIN_FIRST_ARG_ADDR    = 0x0004;
     uint16 internal constant LEAF_ENFORCE_PAR_BPS       = 0x0008;
+    uint16 internal constant LEAF_CUSTOM_SCALE          = 0x0010;
 
     address internal constant NATIVE_RETURN_SENTINEL = 0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE;
 
     uint8 internal constant MAX_DEPTH          = 7;
-    uint8 internal constant MAX_SCALE_EXP      = 18;
+    uint8 internal constant MAX_SCALE_EXP      = 31;
     uint8 internal constant MAX_POLICY_DEPTH   = 8;
     uint8 internal constant MAX_ROTATIONS      = 64;
     uint8 internal constant MAX_FAMILY_MEMBERS = 32;
 
-    bytes4 internal constant ERC1271_MAGIC             = 0x1626ba7e;
-    bytes4 internal constant SEL_ERC20_APPROVE         = 0x095ea7b3;
-    bytes4 internal constant SEL_INCREASE_ALLOWANCE    = 0x39509351;
-    bytes4 internal constant SEL_SET_APPROVAL_FOR_ALL  = 0xa22cb465;
-    bytes4 internal constant SEL_ERC2612_PERMIT        = 0xd505accf;
-    bytes4 internal constant SEL_PERMIT2_APPROVE       = 0x87517c45;
-    bytes4 internal constant SEL_PERMIT2_PERMIT_SINGLE = 0x2b67b570;
-    bytes4 internal constant SEL_PERMIT2_PERMIT_BATCH  = 0x30f28b7a;
+    bytes4 internal constant ERC1271_MAGIC                = 0x1626ba7e;
+    bytes4 internal constant SEL_ERC20_APPROVE            = 0x095ea7b3;
+    bytes4 internal constant SEL_INCREASE_ALLOWANCE       = 0x39509351;
+    bytes4 internal constant SEL_SET_APPROVAL_FOR_ALL     = 0xa22cb465;
+    bytes4 internal constant SEL_ERC2612_PERMIT           = 0xd505accf;
+    bytes4 internal constant SEL_DAI_PERMIT               = 0x8fcbaf0c;
+    bytes4 internal constant SEL_PERMIT2_APPROVE          = 0x87517c45;
+    bytes4 internal constant SEL_PERMIT2_PERMIT_SINGLE    = 0x2b67b570;
+    bytes4 internal constant SEL_PERMIT2_PERMIT_BATCH     = 0x2a2d80d1;
+    bytes4 internal constant SEL_PERMIT2_XFER_SINGLE      = 0x30f28b7a;
+    bytes4 internal constant SEL_PERMIT2_XFER_BATCH       = 0xedd9444b;
+    bytes4 internal constant SEL_PERMIT2_WITNESS_SINGLE   = 0x137c29fe;
+    bytes4 internal constant SEL_PERMIT2_WITNESS_BATCH    = 0xfe8ec1a7;
+    bytes4 internal constant SEL_ERC6909_SET_OPERATOR     = 0x558a7297;
+    bytes4 internal constant SEL_ERC777_AUTH_OPERATOR     = 0x959b8c3f;
+    bytes4 internal constant SEL_AAVE_APPROVE_DELEGATION  = 0xc04a8a10;
+    bytes4 internal constant SEL_AAVE_DELEGATION_WITH_SIG = 0x0b52d558;
 
     uint256 internal constant TSLOT_LOCK        = 0x62f8c7a3d2194b109c5e74f20a81b3d4e5f60718293a4b5c6d7e8f90a1b2c300;
     uint256 internal constant TSLOT_MANDATE_ID  = 0x62f8c7a3d2194b109c5e74f20a81b3d4e5f60718293a4b5c6d7e8f90a1b2c301;
@@ -116,6 +126,7 @@ contract PAER is IPAER {
     mapping(bytes32 => uint256) public override leafMaskOf;
     mapping(bytes32 => bytes32) internal _rootMandate;
     mapping(bytes32 => bytes32) internal _rotationRoot;
+    mapping(bytes32 => bytes32) internal _activeMandate;
     mapping(bytes32 => bytes32) public override parentOf;
     mapping(bytes32 => bytes32) public override predecessorOf;
     mapping(bytes32 => bytes32) public override successorOf;
@@ -282,7 +293,7 @@ contract PAER is IPAER {
         }
 
         address vault = vaultOf[intent.mandateId];
-        bytes4 sel = _validateCalldataAndIndirectLock(cfg, intent.callValue, leaf, targetCalldata);
+        bytes4 sel = _validateCalldataAndIndirectLock(cfg, intent, leaf, targetCalldata);
         bytes32 resolvedDaPtr = _resolveAndValidateDA(intent.daMode, intent.daCommitment, daAux);
 
         address watchedSpender = (leaf.spendAsset != address(0) && leaf.spendAsset == leaf.target)
@@ -332,6 +343,8 @@ contract PAER is IPAER {
         uint256 retInflow,
         bytes calldata agentSig
     ) external override returns (bytes32 newReceiptHead) {
+        _requireNotLocked();
+
         address vault = vaultOf[intent.mandateId];
         if (!isVaultEnforcer[vault][msg.sender]) revert UnauthorizedEnforcer(msg.sender);
 
@@ -410,16 +423,20 @@ contract PAER is IPAER {
             ExecutionReceipt calldata r = rcpts[i];
             if (r.mandateId != mandateId) revert MandateNotLive(r.mandateId, 0);
             curSeq += 1;
-            runningHead = _validateAsyncStep(
-                mandateId,
-                cfg,
-                guard,
-                r,
-                runningHead,
-                curSeq,
-                agentSigs[i],
-                needCp ? counterpartySigs[i] : emptySig,
-                daAuxs[i]
+            runningHead = bytes32(
+                bytes12(
+                    _validateAsyncStep(
+                        mandateId,
+                        cfg,
+                        guard,
+                        r,
+                        runningHead,
+                        curSeq,
+                        agentSigs[i],
+                        needCp ? counterpartySigs[i] : emptySig,
+                        daAuxs[i]
+                    )
+                )
             );
             batchDelta += r.quantizedSpend;
             if (baseSpend + batchDelta > guard.maxCumSpend) {
@@ -478,9 +495,7 @@ contract PAER is IPAER {
         if ((cfg & FLAG_ALLOW_ASYNC_ANCHOR) == 0) revert AsyncAnchorDisabled(mandateId);
         guard = _unpackGuard(_packedGuard[mandateId]);
         _checkTimeWindow(guard);
-        if (bytes12(prevHead) != bytes12(uint96(packed >> 160))) {
-            revert InvalidChainLink(bytes12(uint96(packed >> 160)), bytes12(prevHead));
-        }
+        _validatePrevHead(bytes12(uint96(packed >> 160)), prevHead);
     }
 
     function _commitAsyncTail(
@@ -550,7 +565,8 @@ contract PAER is IPAER {
             || (rcpt.outcomeStatus == 0 || rcpt.outcomeStatus > OUTCOME_ASYNC_OK)
             || (rcpt.quantizedSpend > guard.maxPerAction)
             || (rcpt.quantizedSpend > guard.maxCumSpend)
-            || ((cfg & FLAG_ALLOW_ASYNC_ANCHOR) == 0 && rcpt.outcomeStatus == OUTCOME_ASYNC_OK);
+            || ((cfg & FLAG_ALLOW_ASYNC_ANCHOR) == 0)
+            || _isStatefulBudgetOverflow(mandateId, rcpt.seq, rcpt.quantizedSpend);
         if (!violated) revert FraudProofInvalid();
 
         _slashFamily(rootId, mandateId, rcpt.seq, FRAUD_POLICY_VIOLATION);
@@ -629,8 +645,10 @@ contract PAER is IPAER {
         address cp = _counterparty[oldMandateId];
         if (cp != address(0)) _counterparty[newMandateId] = cp;
 
+        bytes32 rotRoot = rotationRootOf(oldMandateId);
         _rootMandate[newMandateId]   = rootId;
-        _rotationRoot[newMandateId]  = rotationRootOf(oldMandateId);
+        _rotationRoot[newMandateId]  = rotRoot;
+        _activeMandate[rotRoot]      = newMandateId;
         if ((oldCfg & 0x00E0) != 0) parentOf[newMandateId] = parentOf[oldMandateId];
         predecessorOf[newMandateId]  = oldMandateId;
         successorOf[oldMandateId]    = newMandateId;
@@ -693,6 +711,12 @@ contract PAER is IPAER {
         if (_packedState[mandateId] == 0) return bytes32(0);
         bytes32 r = _rotationRoot[mandateId];
         return r == bytes32(0) ? mandateId : r;
+    }
+
+    function activeMandateOf(bytes32 mandateId) public view override returns (bytes32 liveId) {
+        uint256 p;
+        (liveId, p) = _resolveLiveMandate(mandateId);
+        if (p == 0) return bytes32(0);
     }
 
     function getMandateState(bytes32 mandateId) external view override returns (PackedMandateState memory s) {
@@ -765,10 +789,8 @@ contract PAER is IPAER {
         );
         uint256 idx = leaf.leafIdx;
         for (uint256 i = 0; i < d; ++i) {
-            bytes32 sib = proof[i];
-            node = (idx & 1) == 0
-                ? keccak256(abi.encodePacked(uint8(0x01), node, sib))
-                : keccak256(abi.encodePacked(uint8(0x01), sib, node));
+            (bytes32 l, bytes32 r) = (idx & 1) == 0 ? (node, proof[i]) : (proof[i], node);
+            node = keccak256(abi.encodePacked(uint8(0x01), l, r));
             idx >>= 1;
         }
         return node == policyRoot;
@@ -831,9 +853,7 @@ contract PAER is IPAER {
 
         expectedSeq = uint64(uint40(packed >> 120)) + 1;
         if (intent.seq != expectedSeq) revert InvalidSequence(expectedSeq, intent.seq);
-        if (bytes12(intent.prevReceiptHead) != bytes12(uint96(packed >> 160))) {
-            revert InvalidChainLink(bytes12(uint96(packed >> 160)), bytes12(intent.prevReceiptHead));
-        }
+        _validatePrevHead(bytes12(uint96(packed >> 160)), intent.prevReceiptHead);
 
         address vault = vaultOf[intent.mandateId];
         if (intent.target != leaf.target || intent.target == address(this) || intent.target == vault) {
@@ -853,12 +873,12 @@ contract PAER is IPAER {
 
     function _validateCalldataAndIndirectLock(
         uint32 cfg,
-        uint256 callValue,
+        ActionIntent calldata intent,
         PolicyLeaf calldata leaf,
         bytes calldata targetCalldata
     ) internal pure returns (bytes4 sel) {
-        if (leaf.spendAsset != address(0) && callValue != 0) {
-            revert NativeValueNotAuthorized(callValue);
+        if (leaf.spendAsset != address(0) && intent.callValue != 0) {
+            revert NativeValueNotAuthorized(intent.callValue);
         }
         if (targetCalldata.length == 0) {
             if (leaf.selector != bytes4(0) || leaf.spendAsset != address(0)) revert InvalidCalldataSelector();
@@ -872,14 +892,7 @@ contract PAER is IPAER {
         if (sel == bytes4(0) || sel != leaf.selector) revert InvalidCalldataSelector();
 
         if ((cfg & FLAG_STRICT_INDIRECT_LOCK) != 0) {
-            bool isIndirect = (sel == SEL_ERC20_APPROVE)
-                || (sel == SEL_INCREASE_ALLOWANCE)
-                || (sel == SEL_SET_APPROVAL_FOR_ALL)
-                || (sel == SEL_ERC2612_PERMIT)
-                || (sel == SEL_PERMIT2_APPROVE)
-                || (sel == SEL_PERMIT2_PERMIT_SINGLE)
-                || (sel == SEL_PERMIT2_PERMIT_BATCH);
-            if (isIndirect) {
+            if (_isIndirectSelector(sel)) {
                 bool okApprove = (sel == SEL_ERC20_APPROVE)
                     && ((leaf.leafFlags & LEAF_ALLOW_BOUNDED_APPROVE) != 0)
                     && (targetCalldata.length == 68)
@@ -888,6 +901,8 @@ contract PAER is IPAER {
                 if (!okApprove) revert IndirectAuthorityBlocked(sel);
                 address spender = _decodeCleanAddressWord(targetCalldata[4:36]);
                 if (spender != leaf.recipient) revert RecipientMismatch(leaf.recipient, spender);
+                uint256 approveAmt = uint256(bytes32(targetCalldata[36:68]));
+                if (approveAmt > intent.maxRawOutflow) revert OutflowExceedsIntentBound(approveAmt, intent.maxRawOutflow);
             }
         }
         if (leaf.recipient != address(0) && (leaf.leafFlags & LEAF_PIN_FIRST_ARG_ADDR) != 0) {
@@ -919,7 +934,7 @@ contract PAER is IPAER {
             if (retInflow < parFloor) revert ReturnBelowMinimum(retInflow, parFloor);
         }
 
-        uint64 qSpend = _quantizeCeiling(effOutflow, uint8((cfg >> 8) & 0x1f));
+        uint64 qSpend = _quantizeCeiling(effOutflow, uint8((cfg >> 8) & 0x1f), leaf.leafFlags);
         if (qSpend > leaf.leafMaxCap || qSpend > guard.maxPerAction) {
             revert SpendCapExceeded(intent.mandateId, qSpend, leaf.leafMaxCap < guard.maxPerAction ? leaf.leafMaxCap : guard.maxPerAction);
         }
@@ -933,7 +948,7 @@ contract PAER is IPAER {
         (deltaHash, newHead) = _computeDeltaAndHead(
             intent.prevReceiptHead,
             expectedSeq,
-            intent.intentHash,
+            _structHashIntent(intent),
             leaf.target,
             sel,
             leaf.spendAsset,
@@ -1025,14 +1040,8 @@ contract PAER is IPAER {
     ) internal {
         bytes32 cur = includeSelf ? startId : parentOf[startId];
         for (uint256 d = 0; d <= MAX_DEPTH && cur != bytes32(0); ++d) {
-            bytes32 liveAnc = cur;
-            uint256 ancPacked = _packedState[liveAnc];
+            (bytes32 liveAnc, uint256 ancPacked) = _resolveLiveMandate(cur);
             uint32 ancCfg = uint32(ancPacked);
-            for (uint256 hop = 0; hop < MAX_ROTATIONS && (ancCfg & FLAG_ROTATED) != 0; ++hop) {
-                liveAnc = successorOf[liveAnc];
-                ancPacked = _packedState[liveAnc];
-                ancCfg = uint32(ancPacked);
-            }
             if ((ancCfg & MASK_LIVE) != FLAG_ACTIVE) revert AncestorMandateNotLive(liveAnc, ancCfg);
 
             MandateGuard memory ancGuard = _unpackGuard(_packedGuard[liveAnc]);
@@ -1050,6 +1059,52 @@ contract PAER is IPAER {
             }
             cur = parentOf[liveAnc];
         }
+    }
+
+    function _resolveLiveMandate(bytes32 id) internal view returns (bytes32 liveId, uint256 packed) {
+        liveId = id;
+        packed = _packedState[id];
+        if ((uint32(packed) & FLAG_ROTATED) != 0) {
+            bytes32 rotRoot = _rotationRoot[id];
+            if (rotRoot == bytes32(0)) rotRoot = id;
+            liveId = _activeMandate[rotRoot];
+            packed = _packedState[liveId];
+        }
+    }
+
+    function _isStatefulBudgetOverflow(bytes32 mandateId, uint64 rcptSeq, uint64 qSpend)
+        internal
+        view
+        returns (bool)
+    {
+        if (qSpend == 0) return false;
+        bytes32 cur = mandateId;
+        for (uint256 d = 0; d <= MAX_DEPTH && cur != bytes32(0); ++d) {
+            (bytes32 liveId, uint256 p) = _resolveLiveMandate(cur);
+            if (d == 0 && rcptSeq <= uint40(p >> 120)) return false;
+            if (uint256(uint64(p >> 56)) + qSpend > uint64(_packedGuard[liveId] >> 128)) return true;
+            cur = parentOf[liveId];
+        }
+        return false;
+    }
+
+    function _isIndirectSelector(bytes4 sel) internal pure returns (bool) {
+        return (sel == SEL_ERC20_APPROVE)
+            || (sel == SEL_INCREASE_ALLOWANCE)
+            || (sel == SEL_SET_APPROVAL_FOR_ALL)
+            || (sel == SEL_ERC2612_PERMIT)
+            || (sel == SEL_DAI_PERMIT)
+            || (sel == SEL_PERMIT2_APPROVE)
+            || (sel == SEL_PERMIT2_PERMIT_SINGLE)
+            || (sel == SEL_PERMIT2_PERMIT_BATCH)
+            || (sel == SEL_PERMIT2_XFER_SINGLE)
+            || (sel == SEL_PERMIT2_XFER_BATCH)
+            || (sel == SEL_PERMIT2_WITNESS_SINGLE)
+            || (sel == SEL_PERMIT2_WITNESS_BATCH)
+            || (sel == SEL_ERC6909_SET_OPERATOR)
+            || (sel == SEL_ERC777_AUTH_OPERATOR)
+            || (sel == SEL_AAVE_APPROVE_DELEGATION)
+            || (sel == SEL_AAVE_DELEGATION_WITH_SIG);
     }
 
     function _enforceMonotoneAttenuation(
@@ -1079,10 +1134,14 @@ contract PAER is IPAER {
         if (bad) revert AttenuationViolation();
     }
 
-    function _enterTransientLock() internal {
+    function _requireNotLocked() internal view {
         uint256 locked;
         assembly ("memory-safe") { locked := tload(TSLOT_LOCK) }
         if (locked != 0) revert ReentrancyLocked();
+    }
+
+    function _enterTransientLock() internal {
+        _requireNotLocked();
         assembly ("memory-safe") { tstore(TSLOT_LOCK, 1) }
     }
 
@@ -1158,9 +1217,27 @@ contract PAER is IPAER {
         return address(uint160(raw));
     }
 
-    function _quantizeCeiling(uint256 rawAmount, uint8 scaleExp) internal pure returns (uint64) {
+    function _validatePrevHead(bytes12 expected96, bytes32 provided) internal pure {
+        if (bytes12(provided) != expected96) {
+            revert InvalidChainLink(expected96, bytes12(provided));
+        }
+        if (provided != bytes32(expected96)) {
+            revert InvalidReceiptHead(bytes32(expected96), provided);
+        }
+    }
+
+    function _quantizeCeiling(uint256 rawAmount, uint8 mandateScale, uint16 leafFlags)
+        internal
+        pure
+        returns (uint64)
+    {
         if (rawAmount == 0) return 0;
-        uint256 q = ((rawAmount - 1) / (10 ** uint256(scaleExp))) + 1;
+        uint8 scaleExp = (leafFlags & LEAF_CUSTOM_SCALE) != 0
+            ? uint8((leafFlags >> 8) & 0x1f)
+            : mandateScale;
+        uint256 mult = (uint256(leafFlags) >> 13) + 1;
+        if (rawAmount > type(uint256).max / mult) revert SpendCapExceeded(bytes32(0), type(uint256).max, type(uint64).max);
+        uint256 q = ((rawAmount * mult - 1) / (10 ** uint256(scaleExp))) + 1;
         if (q > type(uint64).max) revert SpendCapExceeded(bytes32(0), q, type(uint64).max);
         return uint64(q);
     }
@@ -1347,7 +1424,7 @@ contract PAER is IPAER {
         uint64 quantizedSpend,
         uint8 outcomeStatus
     ) internal pure returns (bytes32) {
-        return keccak256(abi.encodePacked(prevHead, seq, intentHash, deltaHash, quantizedSpend, outcomeStatus));
+        return keccak256(abi.encodePacked(bytes32(bytes12(prevHead)), seq, intentHash, deltaHash, quantizedSpend, outcomeStatus));
     }
 
     function _buildCfg(uint8 alg, uint8 scaleExp, uint8 depth, uint8 rotCount, uint16 userFlags) internal pure returns (uint32) {

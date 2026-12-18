@@ -322,6 +322,22 @@ contract BenchmarkNaivePerReceiptRegistry {
     }
 }
 
+contract BenchmarkMinimalO1RollingHead {
+    mapping(bytes32 => bytes32) public headOf;
+
+    event MinimalHeadUpdated(bytes32 indexed mandateId, bytes32 newHead);
+
+    function initHead(bytes32 mandateId, bytes32 h0) external {
+        headOf[mandateId] = h0;
+    }
+
+    function stepHead(bytes32 mandateId, bytes32 payloadDigest) external returns (bytes32 h) {
+        h = keccak256(abi.encodePacked(headOf[mandateId], payloadDigest));
+        headOf[mandateId] = h;
+        emit MinimalHeadUpdated(mandateId, h);
+    }
+}
+
 contract InternalPolicyProofMeter {
     function measureVerifyCapability(
         IPAER paer,
@@ -404,6 +420,7 @@ contract PAERBench is Test {
     CaveatERC20SpendCap           internal cavSpend;
     CaveatMinReturn               internal cavReturn;
     BenchmarkNaivePerReceiptRegistry internal naiveReg;
+    BenchmarkMinimalO1RollingHead    internal minO1Reg;
 
     address internal principalEOA;
     address internal supplierEOA;
@@ -523,7 +540,7 @@ contract PAERBench is Test {
         for (uint64 s = 1; s <= 2; ++s) {
             IPAER.ExecutionReceipt memory r = _mkRcpt(idR18004Pass, s, pHead, 20, 0x03, 0x02, sha256("p"));
             paer.anchorReceipt(r, pHead, _signP256(PK_R1_8004_PASS, _rcptDig(r), false), "", "");
-            pHead = r.receiptHead;
+            pHead = bytes32(bytes12(r.receiptHead));
         }
 
         idR18004Fail = _regR1(PK_R1_8004_FAIL, 6, STD_LOCKS, g8004, bytes32("B-8004F"));
@@ -531,7 +548,7 @@ contract PAERBench is Test {
         for (uint64 s = 1; s <= 2; ++s) {
             IPAER.ExecutionReceipt memory r = _mkRcpt(idR18004Fail, s, fHead, 0, 0x02, 0x00, bytes32(0));
             paer.anchorReceipt(r, fHead, _signP256(PK_R1_8004_FAIL, _rcptDig(r), false), "", "");
-            fHead = r.receiptHead;
+            fHead = bytes32(bytes12(r.receiptHead));
         }
 
         // Initialize Baseline 1 (5 external ERC-7710 caveat contracts with pre-initialized non-zero slots)
@@ -553,6 +570,9 @@ contract PAERBench is Test {
         naiveReg = new BenchmarkNaivePerReceiptRegistry();
         (uint256 nqx, uint256 nqy) = vm.publicKeyP256(PK_R1_NAIVE_OM);
         naiveReg.enroll(naiveMandateId, nqx, nqy, 1);
+
+        minO1Reg = new BenchmarkMinimalO1RollingHead();
+        minO1Reg.initHead(naiveMandateId, keccak256("MIN-O1-GENESIS"));
     }
 
     // =========================================================================
@@ -772,7 +792,7 @@ contract PAERBench is Test {
             rs[i] = _mkRcpt(idK1Batch64, uint64(i + 1), prev, 10, 0x03, 0x02, sha256(abi.encodePacked("k", i)));
             sigs[i] = _signK1(PK_K1_BATCH64, _rcptDig(rs[i]));
             aux[i] = "";
-            prev = rs[i].receiptHead;
+            prev = bytes32(bytes12(rs[i].receiptHead));
         }
         bytes memory cd = abi.encodeCall(PAER.anchorReceiptBatch, (rs, h0, sigs, cp, aux));
         _measureAndLog("14 anchorReceiptBatch (m=64, 0x01 secp256k1)", address(paer), cd, 64);
@@ -947,6 +967,14 @@ contract PAERBench is Test {
             PAER.verifyPolicyCapability, (root256, mask, leaves256[173], proof)
         );
         _measureAndLog("22b verifyPolicyCapability (d=8 standalone L1 tx)", address(paer), cd, 0);
+    }
+
+    function test_Bench_23_Baseline_MinimalO1RollingHead() public {
+        bytes memory cd = abi.encodeCall(
+            BenchmarkMinimalO1RollingHead.stepHead,
+            (naiveMandateId, sha256("minimal-o1-step"))
+        );
+        _measureAndLog("23 Baseline Minimal O(1) Rolling Head (no auth/policy)", address(minO1Reg), cd, 1);
     }
 
     // =========================================================================
@@ -1172,7 +1200,7 @@ contract PAERBench is Test {
             rs[i] = _mkRcpt(mId, uint64(i + 1), prev, 10, 0x03, 0x02, sha256(abi.encodePacked("b", i)));
             sigs[i] = _signP256(pk, _rcptDig(rs[i]), false);
             aux[i] = "";
-            prev = rs[i].receiptHead;
+            prev = bytes32(bytes12(rs[i].receiptHead));
         }
     }
 
@@ -1187,7 +1215,7 @@ contract PAERBench is Test {
     ) internal pure returns (IPAER.ExecutionReceipt memory r) {
         bytes32 ih = keccak256(abi.encodePacked("i", mId, seq));
         bytes32 dh = keccak256(abi.encodePacked("d", mId, seq, qSpend));
-        bytes32 head = keccak256(abi.encodePacked(prev, seq, ih, dh, qSpend, status));
+        bytes32 head = keccak256(abi.encodePacked(bytes32(bytes12(prev)), seq, ih, dh, qSpend, status));
         r = IPAER.ExecutionReceipt({
             mandateId: mId,
             seq: seq,
@@ -1202,7 +1230,7 @@ contract PAERBench is Test {
     }
 
     function _genesisHead(bytes32 mId) internal view returns (bytes32) {
-        return keccak256(abi.encodePacked("PAER_V1", block.chainid, address(paer), mId));
+        return bytes32(bytes12(keccak256(abi.encodePacked("PAER_V1", block.chainid, address(paer), mId))));
     }
 
     function _intentDig(IPAER.ActionIntent memory a) internal view returns (bytes32) {
