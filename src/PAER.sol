@@ -7,40 +7,40 @@ import {IERC20Minimal} from "./interfaces/IExternalStandards.sol";
 /// @title PAER — Policy-Bound Autonomous Agent Execution Receipt Registry
 /// @notice Reference post-Fusaka (`EIP-7951` `0x100` & `EIP-1153` `TSTORE`) implementation of `IPAER`.
 contract PAER is IPAER {
-    uint8 public constant ALG_SECP256K1 = 0x01;
-    uint8 public constant ALG_SECP256R1 = 0x02;
-    uint8 public constant ALG_ERC1271   = 0x03;
+    uint8 internal constant ALG_SECP256K1 = 0x01;
+    uint8 internal constant ALG_SECP256R1 = 0x02;
+    uint8 internal constant ALG_ERC1271   = 0x03;
 
-    uint8 public constant DA_NONE     = 0x00;
-    uint8 public constant DA_CALLDATA = 0x01;
-    uint8 public constant DA_CIDV1    = 0x02;
-    uint8 public constant DA_EIP4844  = 0x03;
+    uint8 internal constant DA_NONE     = 0x00;
+    uint8 internal constant DA_CALLDATA = 0x01;
+    uint8 internal constant DA_CIDV1    = 0x02;
+    uint8 internal constant DA_EIP4844  = 0x03;
 
-    uint8 public constant OUTCOME_EXECUTED_OK = 0x01;
-    uint8 public constant OUTCOME_SOFT_BREACH = 0x02;
-    uint8 public constant OUTCOME_ASYNC_OK    = 0x03;
+    uint8 internal constant OUTCOME_EXECUTED_OK = 0x01;
+    uint8 internal constant OUTCOME_SOFT_BREACH = 0x02;
+    uint8 internal constant OUTCOME_ASYNC_OK    = 0x03;
 
-    uint8 public constant FRAUD_EQUIVOCATION     = 0x01;
-    uint8 public constant FRAUD_POLICY_VIOLATION = 0x02;
+    uint8 internal constant FRAUD_EQUIVOCATION     = 0x01;
+    uint8 internal constant FRAUD_POLICY_VIOLATION = 0x02;
 
-    uint32 public constant FLAG_REHASH_SHA256            = 0x0001;
+    uint32 internal constant FLAG_REHASH_SHA256            = 0x0001;
     uint32 public constant FLAG_ACTIVE                   = 0x0002;
-    uint32 public constant FLAG_ROTATED                  = 0x0004;
+    uint32 internal constant FLAG_ROTATED                  = 0x0004;
     uint32 public constant FLAG_SLASHED                  = 0x0008;
     uint32 public constant FLAG_PAUSED                   = 0x0010;
-    uint32 public constant FLAG_REQUIRE_COUNTERPARTY_SIG = 0x2000;
-    uint32 public constant FLAG_ALLOW_ASYNC_ANCHOR       = 0x4000;
-    uint32 public constant FLAG_STRICT_INDIRECT_LOCK     = 0x8000;
+    uint32 internal constant FLAG_REQUIRE_COUNTERPARTY_SIG = 0x2000;
+    uint32 internal constant FLAG_ALLOW_ASYNC_ANCHOR       = 0x4000;
+    uint32 internal constant FLAG_STRICT_INDIRECT_LOCK     = 0x8000;
 
     uint32 internal constant MASK_LIVE     = FLAG_ACTIVE | FLAG_SLASHED | FLAG_PAUSED;
     uint16 internal constant USER_CFG_MASK = 0xE001;
 
-    uint16 public constant LEAF_ALLOW_BOUNDED_APPROVE = 0x0001;
-    uint16 public constant LEAF_REQUIRE_RETURN        = 0x0002;
-    uint16 public constant LEAF_PIN_FIRST_ARG_ADDR    = 0x0004;
-    uint16 public constant LEAF_ENFORCE_PAR_BPS       = 0x0008;
+    uint16 internal constant LEAF_ALLOW_BOUNDED_APPROVE = 0x0001;
+    uint16 internal constant LEAF_REQUIRE_RETURN        = 0x0002;
+    uint16 internal constant LEAF_PIN_FIRST_ARG_ADDR    = 0x0004;
+    uint16 internal constant LEAF_ENFORCE_PAR_BPS       = 0x0008;
 
-    address public constant NATIVE_RETURN_SENTINEL = 0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE;
+    address internal constant NATIVE_RETURN_SENTINEL = 0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE;
 
     uint8 internal constant MAX_DEPTH          = 7;
     uint8 internal constant MAX_SCALE_EXP      = 18;
@@ -75,7 +75,7 @@ contract PAER is IPAER {
     uint256 internal constant R1_HALF_N =
         0x7fffffff800000007fffffffffffffffde737d56d38bcf4279dce5617e3192a8;
 
-    bytes32 public constant EIP712_DOMAIN_TYPEHASH = keccak256(
+    bytes32 internal constant EIP712_DOMAIN_TYPEHASH = keccak256(
         "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
     );
     bytes32 public constant ACTION_INTENT_TYPEHASH = keccak256(
@@ -365,42 +365,22 @@ contract PAER is IPAER {
         bytes calldata daAux
     ) external override {
         bytes32 mandateId = rcpt.mandateId;
-        uint256 packed = _packedState[mandateId];
-        uint32 cfg = uint32(packed);
-        if ((cfg & MASK_LIVE) != FLAG_ACTIVE) revert MandateNotLive(mandateId, cfg);
-        if ((cfg & FLAG_ALLOW_ASYNC_ANCHOR) == 0) revert AsyncAnchorDisabled(mandateId);
-
-        MandateGuard memory guard = _unpackGuard(_packedGuard[mandateId]);
-        _checkTimeWindow(guard);
-        if (bytes12(prevReceiptHead) != bytes12(uint96(packed >> 160))) {
-            revert InvalidChainLink(bytes12(uint96(packed >> 160)), bytes12(prevReceiptHead));
-        }
+        (uint256 packed, uint32 cfg, MandateGuard memory guard) = _checkAsyncHeader(mandateId, prevReceiptHead);
 
         uint64 expectedSeq = uint64(uint40(packed >> 120)) + 1;
         bytes32 newHead = _validateAsyncStep(
+            mandateId, cfg, guard, rcpt, prevReceiptHead, expectedSeq, agentSig, counterpartySig, daAux
+        );
+        _commitAsyncTail(
             mandateId,
+            packed,
             cfg,
             guard,
-            rcpt,
-            prevReceiptHead,
+            newHead,
             expectedSeq,
-            agentSig,
-            counterpartySig,
-            daAux
+            rcpt.quantizedSpend,
+            rcpt.outcomeStatus == OUTCOME_SOFT_BREACH ? 1 : 0
         );
-
-        uint64 newSpend = uint64(packed >> 56) + rcpt.quantizedSpend;
-        if (newSpend > guard.maxCumSpend) revert SpendCapExceeded(mandateId, newSpend, guard.maxCumSpend);
-
-        _syncAncestors(mandateId, rcpt.quantizedSpend, 0, false);
-
-        uint24 newBreaches = uint24(packed >> 32) + (rcpt.outcomeStatus == OUTCOME_SOFT_BREACH ? 1 : 0);
-        uint32 finalCfg = cfg;
-        if (newBreaches > guard.maxBreaches) {
-            finalCfg = cfg | FLAG_PAUSED;
-            emit MandatePauseUpdated(mandateId, true);
-        }
-        _packedState[mandateId] = _packState(bytes12(newHead), uint40(expectedSeq), newSpend, newBreaches, finalCfg);
     }
 
     function anchorReceiptBatch(
@@ -414,24 +394,15 @@ contract PAER is IPAER {
         if (m == 0 || m != agentSigs.length || m != daAuxs.length) revert InvalidSequence(1, 0);
 
         bytes32 mandateId = rcpts[0].mandateId;
-        uint256 packed = _packedState[mandateId];
-        uint32 cfg = uint32(packed);
-        if ((cfg & MASK_LIVE) != FLAG_ACTIVE) revert MandateNotLive(mandateId, cfg);
-        if ((cfg & FLAG_ALLOW_ASYNC_ANCHOR) == 0) revert AsyncAnchorDisabled(mandateId);
+        (uint256 packed, uint32 cfg, MandateGuard memory guard) = _checkAsyncHeader(mandateId, initialPrevHead);
 
         bool needCp = (cfg & FLAG_REQUIRE_COUNTERPARTY_SIG) != 0;
         if (needCp && counterpartySigs.length != m) revert InvalidSequence(uint64(m), uint64(counterpartySigs.length));
 
-        MandateGuard memory guard = _unpackGuard(_packedGuard[mandateId]);
-        _checkTimeWindow(guard);
-        if (bytes12(initialPrevHead) != bytes12(uint96(packed >> 160))) {
-            revert InvalidChainLink(bytes12(uint96(packed >> 160)), bytes12(initialPrevHead));
-        }
-
         uint64 curSeq      = uint64(uint40(packed >> 120));
-        uint64 curSpend    = uint64(packed >> 56);
-        uint24 curBreaches = uint24(packed >> 32);
+        uint64 baseSpend   = uint64(packed >> 56);
         uint64 batchDelta  = 0;
+        uint24 breachDelta = 0;
         bytes32 runningHead = initialPrevHead;
         bytes calldata emptySig = msg.data[0:0];
 
@@ -450,20 +421,53 @@ contract PAER is IPAER {
                 needCp ? counterpartySigs[i] : emptySig,
                 daAuxs[i]
             );
-            curSpend += r.quantizedSpend;
             batchDelta += r.quantizedSpend;
-            if (curSpend > guard.maxCumSpend) revert SpendCapExceeded(mandateId, curSpend, guard.maxCumSpend);
-            if (r.outcomeStatus == OUTCOME_SOFT_BREACH) curBreaches += 1;
+            if (baseSpend + batchDelta > guard.maxCumSpend) {
+                revert SpendCapExceeded(mandateId, baseSpend + batchDelta, guard.maxCumSpend);
+            }
+            if (r.outcomeStatus == OUTCOME_SOFT_BREACH) breachDelta += 1;
         }
 
-        _syncAncestors(mandateId, batchDelta, 0, false);
+        _commitAsyncTail(mandateId, packed, cfg, guard, runningHead, curSeq, batchDelta, breachDelta);
+    }
 
+    function _checkAsyncHeader(bytes32 mandateId, bytes32 prevHead)
+        internal
+        view
+        returns (uint256 packed, uint32 cfg, MandateGuard memory guard)
+    {
+        packed = _packedState[mandateId];
+        cfg = uint32(packed);
+        if ((cfg & MASK_LIVE) != FLAG_ACTIVE) revert MandateNotLive(mandateId, cfg);
+        if ((cfg & FLAG_ALLOW_ASYNC_ANCHOR) == 0) revert AsyncAnchorDisabled(mandateId);
+        guard = _unpackGuard(_packedGuard[mandateId]);
+        _checkTimeWindow(guard);
+        if (bytes12(prevHead) != bytes12(uint96(packed >> 160))) {
+            revert InvalidChainLink(bytes12(uint96(packed >> 160)), bytes12(prevHead));
+        }
+    }
+
+    function _commitAsyncTail(
+        bytes32 mandateId,
+        uint256 packed,
+        uint32 cfg,
+        MandateGuard memory guard,
+        bytes32 finalHead,
+        uint64 finalSeq,
+        uint64 spendDelta,
+        uint24 breachDelta
+    ) internal {
+        uint64 newSpend = uint64(packed >> 56) + spendDelta;
+        if (newSpend > guard.maxCumSpend) revert SpendCapExceeded(mandateId, newSpend, guard.maxCumSpend);
+        _syncAncestors(mandateId, spendDelta, 0, false);
+
+        uint24 newBreaches = uint24(packed >> 32) + breachDelta;
         uint32 finalCfg = cfg;
-        if (curBreaches > guard.maxBreaches) {
+        if (newBreaches > guard.maxBreaches) {
             finalCfg = cfg | FLAG_PAUSED;
             emit MandatePauseUpdated(mandateId, true);
         }
-        _packedState[mandateId] = _packState(bytes12(runningHead), uint40(curSeq), curSpend, curBreaches, finalCfg);
+        _packedState[mandateId] = _packState(bytes12(finalHead), uint40(finalSeq), newSpend, newBreaches, finalCfg);
     }
 
     // =========================================================================
@@ -987,36 +991,23 @@ contract PAER is IPAER {
     ) internal view {
         MandateGuard memory pg = _unpackGuard(_packedGuard[parentId]);
         uint256 pMask = leafMaskOf[parentId];
-        if (p.childLeafMask == 0 || (p.childLeafMask & pMask) != p.childLeafMask) revert AttenuationViolation();
-        if (p.childGuard.maxCumSpend == 0 || p.childGuard.maxPerAction > p.childGuard.maxCumSpend) {
-            revert AttenuationViolation();
-        }
-        if (p.childGuard.maxPerAction > pg.maxPerAction) revert AttenuationViolation();
-        if (uint64(parentPacked >> 56) + p.childGuard.maxCumSpend > pg.maxCumSpend) revert AttenuationViolation();
-        if (p.childGuard.validAfter < pg.validAfter) revert AttenuationViolation();
-        if (pg.validUntil != 0 && (p.childGuard.validUntil == 0 || p.childGuard.validUntil > pg.validUntil)) {
-            revert AttenuationViolation();
-        }
-        if (p.childGuard.validUntil != 0 && p.childGuard.validUntil < p.childGuard.validAfter) {
-            revert AttenuationViolation();
-        }
-        if (p.childGuard.minReturnBps < pg.minReturnBps || p.childGuard.maxBreaches > pg.maxBreaches) {
-            revert AttenuationViolation();
-        }
-        if ((p.childGuard.policyFlags & pg.policyFlags) != pg.policyFlags) revert AttenuationViolation();
-        if ((parentCfg & FLAG_STRICT_INDIRECT_LOCK) != 0 && (p.childCfgFlags & FLAG_STRICT_INDIRECT_LOCK) == 0) {
-            revert AttenuationViolation();
-        }
-        if ((parentCfg & FLAG_ALLOW_ASYNC_ANCHOR) == 0 && (p.childCfgFlags & FLAG_ALLOW_ASYNC_ANCHOR) != 0) {
-            revert AttenuationViolation();
-        }
-        if ((parentCfg & FLAG_REQUIRE_COUNTERPARTY_SIG) != 0 && (p.childCfgFlags & FLAG_REQUIRE_COUNTERPARTY_SIG) == 0) {
-            revert AttenuationViolation();
-        }
         address parentCp = _counterparty[parentId];
-        if (parentCp != address(0) && p.childCounterparty != address(0) && p.childCounterparty != parentCp) {
-            revert AttenuationViolation();
-        }
+
+        bool bad = (p.childLeafMask == 0 || (p.childLeafMask & pMask) != p.childLeafMask)
+            || (p.childGuard.maxCumSpend == 0 || p.childGuard.maxPerAction > p.childGuard.maxCumSpend)
+            || (p.childGuard.maxPerAction > pg.maxPerAction)
+            || (uint64(parentPacked >> 56) + p.childGuard.maxCumSpend > pg.maxCumSpend)
+            || (p.childGuard.validAfter < pg.validAfter)
+            || (pg.validUntil != 0 && (p.childGuard.validUntil == 0 || p.childGuard.validUntil > pg.validUntil))
+            || (p.childGuard.validUntil != 0 && p.childGuard.validUntil < p.childGuard.validAfter)
+            || (p.childGuard.minReturnBps < pg.minReturnBps || p.childGuard.maxBreaches > pg.maxBreaches)
+            || ((p.childGuard.policyFlags & pg.policyFlags) != pg.policyFlags)
+            || ((parentCfg & FLAG_STRICT_INDIRECT_LOCK) != 0 && (p.childCfgFlags & FLAG_STRICT_INDIRECT_LOCK) == 0)
+            || ((parentCfg & FLAG_ALLOW_ASYNC_ANCHOR) == 0 && (p.childCfgFlags & FLAG_ALLOW_ASYNC_ANCHOR) != 0)
+            || ((parentCfg & FLAG_REQUIRE_COUNTERPARTY_SIG) != 0 && (p.childCfgFlags & FLAG_REQUIRE_COUNTERPARTY_SIG) == 0)
+            || (parentCp != address(0) && p.childCounterparty != address(0) && p.childCounterparty != parentCp);
+
+        if (bad) revert AttenuationViolation();
     }
 
     function _enterTransientLock() internal {
@@ -1261,7 +1252,10 @@ contract PAER is IPAER {
         (bool callOk, bytes memory ret) = gw.staticcall{gas: 100_000}(
             abi.encodeWithSelector(ERC1271_MAGIC, digest, sig)
         );
-        return callOk && ret.length >= 32 && bytes4(abi.decode(ret, (bytes32))) == ERC1271_MAGIC;
+        if (!callOk || ret.length < 32) return false;
+        bytes32 word;
+        assembly ("memory-safe") { word := mload(add(ret, 0x20)) }
+        return bytes4(word) == ERC1271_MAGIC;
     }
 
     function _checkTimeWindow(MandateGuard memory g) internal view {

@@ -1331,7 +1331,7 @@ contract PAERTest is Test {
         assertEq(paer.getMandateState(mId).cumSpend, 500);
     }
 
-    function test_VerifyPolicyCapability_Depth8MerkleTree_And_LeafMask() public {
+    function test_VerifyPolicyCapability_Depth8MerkleTree_And_LeafMask() public view {
         IPAER.PolicyLeaf[] memory leaves = new IPAER.PolicyLeaf[](256);
         for (uint256 i = 0; i < 256; ++i) {
             leaves[i] = IPAER.PolicyLeaf({
