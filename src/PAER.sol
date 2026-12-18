@@ -66,7 +66,8 @@ contract PAER is IPAER {
 
     uint256 internal constant K1_HALF_N =
         0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0;
-    uint256 internal constant R1_P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff;
+    uint256 internal constant R1_P =
+        0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff;
     uint256 internal constant R1_B =
         0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b;
     uint256 internal constant R1_N =
@@ -428,6 +429,42 @@ contract PAER is IPAER {
         }
 
         _commitAsyncTail(mandateId, packed, cfg, guard, runningHead, curSeq, batchDelta, breachDelta);
+    }
+
+    function _callP256Verify(bytes32 m, uint256 r, uint256 s, bytes32 mandateId)
+        private
+        view
+        returns (bool ok)
+    {
+        uint256 qx = _p256Qx[mandateId];
+        uint256 qy = _p256Qy[mandateId];
+        assembly ("memory-safe") {
+            let p := mload(0x40)
+            mstore(p, m)
+            mstore(add(p, 0x20), r)
+            mstore(add(p, 0x40), s)
+            mstore(add(p, 0x60), qx)
+            mstore(add(p, 0x80), qy)
+            let callOk := staticcall(gas(), 0x100, p, 0xa0, p, 0x20)
+            ok := and(callOk, and(eq(returndatasize(), 0x20), eq(mload(p), 1)))
+        }
+    }
+
+    function _computeDeltaAndHead(
+        bytes32 prevHead,
+        uint64 seq,
+        bytes32 intentHash,
+        address target,
+        bytes4 sel,
+        address spendAsset,
+        uint256 effOutflow,
+        uint256 retInflow,
+        uint64 qSpend
+    ) private pure returns (bytes32 deltaHash, bytes32 newHead) {
+        deltaHash = keccak256(
+            abi.encodePacked(target, sel, spendAsset, effOutflow, retInflow, OUTCOME_EXECUTED_OK)
+        );
+        newHead = _computeReceiptHead(prevHead, seq, intentHash, deltaHash, qSpend, OUTCOME_EXECUTED_OK);
     }
 
     function _checkAsyncHeader(bytes32 mandateId, bytes32 prevHead)
@@ -879,10 +916,18 @@ contract PAER is IPAER {
 
         _syncAncestors(intent.mandateId, qSpend, 0, false);
 
-        bytes32 deltaHash = keccak256(
-            abi.encodePacked(leaf.target, sel, leaf.spendAsset, effOutflow, retInflow, OUTCOME_EXECUTED_OK)
+        bytes32 deltaHash;
+        (deltaHash, newHead) = _computeDeltaAndHead(
+            intent.prevReceiptHead,
+            expectedSeq,
+            intent.intentHash,
+            leaf.target,
+            sel,
+            leaf.spendAsset,
+            effOutflow,
+            retInflow,
+            qSpend
         );
-        newHead = _computeReceiptHead(intent.prevReceiptHead, expectedSeq, intent.intentHash, deltaHash, qSpend, OUTCOME_EXECUTED_OK);
 
         _packedState[intent.mandateId] = _packState(
             bytes12(newHead),
@@ -1206,19 +1251,7 @@ contract PAER is IPAER {
             }
             if (r == 0 || r >= R1_N || s == 0 || s > R1_HALF_N) return false;
             bytes32 m = (cfg & FLAG_REHASH_SHA256) != 0 ? sha256(abi.encodePacked(digest)) : digest;
-            uint256 qx = _p256Qx[mandateId];
-            uint256 qy = _p256Qy[mandateId];
-            assembly ("memory-safe") {
-                let p := mload(0x40)
-                mstore(p, m)
-                mstore(add(p, 0x20), r)
-                mstore(add(p, 0x40), s)
-                mstore(add(p, 0x60), qx)
-                mstore(add(p, 0x80), qy)
-                let callOk := staticcall(gas(), 0x100, p, 0xa0, p, 0x20)
-                ok := and(callOk, and(eq(returndatasize(), 0x20), eq(mload(p), 1)))
-            }
-            return ok;
+            return _callP256Verify(m, r, s, mandateId);
         }
         if (alg == ALG_ERC1271) return _verify1271Addr(_keyAddr[mandateId], digest, sig);
         return false;
