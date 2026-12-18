@@ -1,0 +1,14 @@
+# Foundry artifacts
+out/
+cache/
+broadcast/
+.gas-snapshot
+gas-report.txt
+bench-logs.txt
+sim-report.json
+
+# Python & OS artifacts
+__pycache__/
+*.pyc
+.DS_Store
+*.zip

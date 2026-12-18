@@ -1,0 +1,90 @@
+name: PAER Conformance & Gas CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+env:
+  FOUNDRY_DISABLE_NIGHTLY_WARNING: "true"
+
+jobs:
+  foundry-osaka-suite:
+    name: Foundry Fusaka/Osaka (EIP-7951 & EIP-1153) Suite & Gas Report
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Ensure forge-std is present
+        run: |
+          if [ ! -f "lib/forge-std/src/Test.sol" ]; then
+            mkdir -p lib
+            rm -rf lib/forge-std
+            git clone --depth 1 https://github.com/foundry-rs/forge-std.git lib/forge-std
+          fi
+
+      - name: Install Foundry toolchain
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: nightly
+
+      - name: Verify compiler & EVM configuration
+        run: |
+          forge --version
+          forge build --sizes
+
+      - name: Run conformance, A1-A4 adversarial & fuzz tests with gas report
+        run: |
+          set -o pipefail
+          forge test -vv --gas-report | tee gas-report.txt
+
+      - name: Extract worked N=4 autonomous session test vector
+        run: |
+          forge test --match-test test_WorkedVector_AutonomousSession_N4 -vv | tee worked-vector.txt
+
+      - name: Run isolated cold-storage L1 benchmarks
+        run: |
+          forge test --match-contract PAERBench -vv | tee bench-logs.txt
+
+      - name: Generate deterministic gas snapshot
+        run: |
+          forge snapshot --asc
+
+      - name: Upload EVM gas & test vector artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: paer-evm-benchmarks
+          path: |
+            gas-report.txt
+            worked-vector.txt
+            bench-logs.txt
+            .gas-snapshot
+
+  agent-workload-simulator:
+    name: Deterministic 30k-Action Workload & Live Crypto Simulator
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install NumPy
+        run: python -m pip install --upgrade pip numpy
+
+      - name: Run deterministic simulator & verify invariants
+        run: python scripts/bench_sim.py --json-out sim-report.json
+
+      - name: Upload simulation JSON report
+        uses: actions/upload-artifact@v4
+        with:
+          name: paer-simulation-report
+          path: sim-report.json
