@@ -4,7 +4,7 @@ pragma solidity ^0.8.31;
 import {IPAER, IPAERSlashHook, IPAERVault} from "./interfaces/IPAER.sol";
 import {IERC20Minimal} from "./interfaces/IExternalStandards.sol";
 
-/// @title PAER â€” Policy-Bound Autonomous Agent Execution Receipt Registry
+/// @title PAER Ã¢â‚¬â€ Policy-Bound Autonomous Agent Execution Receipt Registry
 /// @notice Reference post-Fusaka (`EIP-7951` `0x100` & `EIP-1153` `TSTORE`) implementation of `IPAER`.
 contract PAER is IPAER {
     uint8 internal constant ALG_SECP256K1 = 0x01;
@@ -370,6 +370,15 @@ contract PAER is IPAER {
     // 3. Asynchronous / Offchain (`x402` / MCP / L2) Receipt Anchoring & Batching
     // =========================================================================
 
+    struct AsyncCtx {
+        bytes32 mandateId;
+        uint256 packed;
+        uint64  origSpend;
+        uint64  maxPerAction;
+        uint64  maxCumSpend;
+        uint16  maxBreaches;
+    }
+
     function anchorReceipt(
         ExecutionReceipt calldata rcpt,
         bytes32 prevReceiptHead,
@@ -377,23 +386,9 @@ contract PAER is IPAER {
         bytes calldata counterpartySig,
         bytes calldata daAux
     ) external override {
-        bytes32 mandateId = rcpt.mandateId;
-        (uint256 packed, uint32 cfg, MandateGuard memory guard) = _checkAsyncHeader(mandateId, prevReceiptHead);
-
-        uint64 expectedSeq = uint64(uint40(packed >> 120)) + 1;
-        bytes32 newHead = _validateAsyncStep(
-            mandateId, cfg, guard, rcpt, prevReceiptHead, expectedSeq, agentSig, counterpartySig, daAux
-        );
-        _commitAsyncTail(
-            mandateId,
-            packed,
-            cfg,
-            guard,
-            newHead,
-            expectedSeq,
-            rcpt.quantizedSpend,
-            rcpt.outcomeStatus == OUTCOME_SOFT_BREACH ? 1 : 0
-        );
+        AsyncCtx memory ctx = _checkAsyncHeader(rcpt.mandateId, prevReceiptHead);
+        _validateAsyncStep(ctx, rcpt, agentSig, counterpartySig, daAux);
+        _commitAsyncTail(ctx);
     }
 
     function anchorReceiptBatch(
@@ -406,43 +401,24 @@ contract PAER is IPAER {
         uint256 m = rcpts.length;
         if (m == 0 || m != agentSigs.length || m != daAuxs.length) revert InvalidSequence(1, 0);
 
-        bytes32 mandateId = rcpts[0].mandateId;
-        (uint256 packed, uint32 cfg, MandateGuard memory guard) = _checkAsyncHeader(mandateId, initialPrevHead);
-
-        bool needCp = (cfg & FLAG_REQUIRE_COUNTERPARTY_SIG) != 0;
-        if (needCp && counterpartySigs.length != m) revert InvalidSequence(uint64(m), uint64(counterpartySigs.length));
-
-        uint64 curSeq      = uint64(uint40(packed >> 120));
-        uint64 baseSpend   = uint64(packed >> 56);
-        uint64 batchDelta  = 0;
-        uint24 breachDelta = 0;
-        bytes32 runningHead = initialPrevHead;
-        bytes calldata emptySig = msg.data[0:0];
+        AsyncCtx memory ctx = _checkAsyncHeader(rcpts[0].mandateId, initialPrevHead);
+        if ((uint32(ctx.packed) & FLAG_REQUIRE_COUNTERPARTY_SIG) != 0 && counterpartySigs.length != m) {
+            revert InvalidSequence(uint64(m), uint64(counterpartySigs.length));
+        }
 
         for (uint256 i = 0; i < m; ++i) {
             ExecutionReceipt calldata r = rcpts[i];
-            if (r.mandateId != mandateId) revert MandateNotLive(r.mandateId, 0);
-            curSeq += 1;
-            runningHead = _validateAsyncStep(
-                mandateId,
-                cfg,
-                guard,
+            if (r.mandateId != ctx.mandateId) revert MandateNotLive(r.mandateId, 0);
+            _validateAsyncStep(
+                ctx,
                 r,
-                runningHead,
-                curSeq,
                 agentSigs[i],
-                needCp ? counterpartySigs[i] : emptySig,
+                (uint32(ctx.packed) & FLAG_REQUIRE_COUNTERPARTY_SIG) != 0 ? counterpartySigs[i] : msg.data[0:0],
                 daAuxs[i]
             );
-            runningHead = bytes32(bytes12(runningHead));
-            batchDelta += r.quantizedSpend;
-            if (baseSpend + batchDelta > guard.maxCumSpend) {
-                revert SpendCapExceeded(mandateId, baseSpend + batchDelta, guard.maxCumSpend);
-            }
-            if (r.outcomeStatus == OUTCOME_SOFT_BREACH) breachDelta += 1;
         }
 
-        _commitAsyncTail(mandateId, packed, cfg, guard, runningHead, curSeq, batchDelta, breachDelta);
+        _commitAsyncTail(ctx);
     }
 
     function _callP256Verify(bytes32 m, uint256 r, uint256 s, bytes32 mandateId)
@@ -510,38 +486,34 @@ contract PAER is IPAER {
     function _checkAsyncHeader(bytes32 mandateId, bytes32 prevHead)
         internal
         view
-        returns (uint256 packed, uint32 cfg, MandateGuard memory guard)
+        returns (AsyncCtx memory ctx)
     {
-        packed = _packedState[mandateId];
-        cfg = uint32(packed);
+        uint256 packed = _packedState[mandateId];
+        uint32 cfg = uint32(packed);
         if ((cfg & MASK_LIVE) != FLAG_ACTIVE) revert MandateNotLive(mandateId, cfg);
         if ((cfg & FLAG_ALLOW_ASYNC_ANCHOR) == 0) revert AsyncAnchorDisabled(mandateId);
-        guard = _unpackGuard(_packedGuard[mandateId]);
+        MandateGuard memory guard = _unpackGuard(_packedGuard[mandateId]);
         _checkTimeWindow(guard);
         _validatePrevHead(bytes12(uint96(packed >> 160)), prevHead);
+
+        ctx.mandateId    = mandateId;
+        ctx.packed       = packed;
+        ctx.origSpend    = uint64(packed >> 56);
+        ctx.maxPerAction = guard.maxPerAction;
+        ctx.maxCumSpend  = guard.maxCumSpend;
+        ctx.maxBreaches  = guard.maxBreaches;
     }
 
-    function _commitAsyncTail(
-        bytes32 mandateId,
-        uint256 packed,
-        uint32 cfg,
-        MandateGuard memory guard,
-        bytes32 finalHead,
-        uint64 finalSeq,
-        uint64 spendDelta,
-        uint24 breachDelta
-    ) internal {
-        uint64 newSpend = uint64(packed >> 56) + spendDelta;
-        if (newSpend > guard.maxCumSpend) revert SpendCapExceeded(mandateId, newSpend, guard.maxCumSpend);
-        if ((cfg & 0x00E0) != 0) _syncAncestors(mandateId, spendDelta, 0, false);
+    function _commitAsyncTail(AsyncCtx memory ctx) internal {
+        uint256 packed = ctx.packed;
+        uint64 spendDelta = uint64(packed >> 56) - ctx.origSpend;
+        if ((uint32(packed) & 0x00E0) != 0) _syncAncestors(ctx.mandateId, spendDelta, 0, false);
 
-        uint24 newBreaches = uint24(packed >> 32) + breachDelta;
-        uint32 finalCfg = cfg;
-        if (newBreaches > guard.maxBreaches) {
-            finalCfg = cfg | FLAG_PAUSED;
-            emit MandatePauseUpdated(mandateId, true);
+        if (uint24(packed >> 32) > ctx.maxBreaches) {
+            packed |= uint256(FLAG_PAUSED);
+            emit MandatePauseUpdated(ctx.mandateId, true);
         }
-        _packedState[mandateId] = _packState(bytes12(finalHead), uint40(finalSeq), newSpend, newBreaches, finalCfg);
+        _packedState[ctx.mandateId] = packed;
     }
 
     // =========================================================================
@@ -999,32 +971,51 @@ contract PAER is IPAER {
     }
 
     function _validateAsyncStep(
-        bytes32 mandateId,
-        uint32 cfg,
-        MandateGuard memory guard,
+        AsyncCtx memory ctx,
         ExecutionReceipt calldata r,
-        bytes32 prevHead,
-        uint64 expectedSeq,
         bytes calldata agentSig,
         bytes calldata cpSig,
         bytes calldata daAux
-    ) internal returns (bytes32 computedHead) {
+    ) internal {
+        uint64 expectedSeq = uint64(uint40(ctx.packed >> 120)) + 1;
         if (r.seq != expectedSeq) revert InvalidSequence(expectedSeq, r.seq);
         if (r.outcomeStatus == 0 || r.outcomeStatus > OUTCOME_ASYNC_OK) {
             revert InvalidOutcomeStatus(r.outcomeStatus);
         }
-        if (r.quantizedSpend > guard.maxPerAction) {
-            revert SpendCapExceeded(mandateId, r.quantizedSpend, guard.maxPerAction);
+        if (r.quantizedSpend > ctx.maxPerAction) {
+            revert SpendCapExceeded(ctx.mandateId, r.quantizedSpend, ctx.maxPerAction);
         }
-        computedHead = _computeReceiptHead(
-            prevHead, expectedSeq, r.intentHash, r.deltaHash, r.quantizedSpend, r.outcomeStatus
+        if (uint256(uint64(ctx.packed >> 56)) + r.quantizedSpend > ctx.maxCumSpend) {
+            revert SpendCapExceeded(
+                ctx.mandateId,
+                uint256(uint64(ctx.packed >> 56)) + r.quantizedSpend,
+                ctx.maxCumSpend
+            );
+        }
+
+        bytes32 computedHead = _computeReceiptHead(
+            bytes32(bytes12(uint96(ctx.packed >> 160))),
+            expectedSeq,
+            r.intentHash,
+            r.deltaHash,
+            r.quantizedSpend,
+            r.outcomeStatus
         );
         if (computedHead != r.receiptHead) revert InvalidReceiptHead(computedHead, r.receiptHead);
 
         bytes32 resolvedDaPtr = _resolveAndValidateDA(r.daMode, r.daCommitment, daAux);
-        _verifyAsyncReceiptSigs(mandateId, cfg, r, agentSig, cpSig);
+        _verifyAsyncReceiptSigs(ctx.mandateId, uint32(ctx.packed), r, agentSig, cpSig);
+
+        ctx.packed = _packState(
+            bytes12(computedHead),
+            uint40(expectedSeq),
+            uint64(ctx.packed >> 56) + r.quantizedSpend,
+            uint24(ctx.packed >> 32) + (r.outcomeStatus == OUTCOME_SOFT_BREACH ? uint24(1) : uint24(0)),
+            uint32(ctx.packed)
+        );
+
         emit ReceiptCommitted(
-            mandateId,
+            ctx.mandateId,
             expectedSeq,
             computedHead,
             r.intentHash,
