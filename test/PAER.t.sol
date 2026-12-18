@@ -130,9 +130,14 @@ contract MockPAERVault is IPAERVault {
 
 contract MockDirectSwapPool {
     IPAER   public immutable paer;
+    bool    public recordContext;
     bool    public observedLocked;
     bytes32 public observedMandateId;
     uint256 public observedSpendPre;
+
+    function setRecordContext(bool on) external {
+        recordContext = on;
+    }
 
     bool               public triggerReentrancy;
     IPAER.ActionIntent internal _reIntent;
@@ -167,10 +172,12 @@ contract MockDirectSwapPool {
         uint256 amountIn,
         uint256 amountOut
     ) external returns (uint256) {
-        IPAER.ActiveContext memory ctx = paer.getActiveContext();
-        observedLocked    = ctx.locked;
-        observedMandateId = ctx.mandateId;
-        observedSpendPre  = ctx.spendPre;
+        if (recordContext) {
+            IPAER.ActiveContext memory ctx = paer.getActiveContext();
+            observedLocked    = ctx.locked;
+            observedMandateId = ctx.mandateId;
+            observedSpendPre  = ctx.spendPre;
+        }
 
         if (triggerReentrancy) {
             triggerReentrancy = false;
@@ -509,6 +516,7 @@ contract PAERTest is Test {
         bytes memory sig = _signP256(PK_R1_ROOT, _intentDigest(intent), false);
         bytes32[] memory proof0 = _policyProof(leaves, 0);
 
+        swapPool.setRecordContext(true);
         paer.executeWithReceipt(intent, leaves[0], proof0, swapData, sig, "", "");
 
         assertTrue(swapPool.observedLocked());
@@ -1194,7 +1202,7 @@ contract PAERTest is Test {
 
         IPAER.ActionIntent memory i1 = _mkIntent(mId, 1, _genesisHead(mId), address(swapPool), 0, innerSwap, 120e6, 0.05 ether);
         bytes memory args1 = abi.encode(
-            i1,
+            _toCompact(i1),
             leaves[0],
             _policyProof(leaves, 0),
             _signP256(PK_R1_ROOT, _intentDigest(i1), false)
@@ -1213,7 +1221,7 @@ contract PAERTest is Test {
 
         IPAER.ActionIntent memory i2 = _mkIntent(mRot, 2, h1, address(swapPool), 0, innerSwap, 120e6, 0.05 ether);
         bytes memory args2 = abi.encode(
-            i2,
+            _toCompact(i2),
             leaves[0],
             _policyProof(leaves, 0),
             _signP256(PK_R1_ROOT + 90, _intentDigest(i2), false)
@@ -1759,6 +1767,23 @@ contract PAERTest is Test {
         bytes32 dig = _rotationDigest(oldMandateId, curSeq, 0x02, false, keccak256(newPkEnc), newSalt);
         bytes memory dualSig = abi.encode(_signP256(oldPk, dig, false), _signP256(newPk, dig, false));
         return paer.rotateAgentKey(oldMandateId, 0x02, false, newPkEnc, newSalt, dualSig);
+    }
+
+    function _toCompact(IPAER.ActionIntent memory a)
+        internal
+        pure
+        returns (ERC7710ReceiptEnforcer.CompactIntent memory)
+    {
+        return ERC7710ReceiptEnforcer.CompactIntent({
+            mandateId: a.mandateId,
+            seq: a.seq,
+            prevReceiptHead: a.prevReceiptHead,
+            intentHash: a.intentHash,
+            maxRawOutflow: a.maxRawOutflow,
+            minRawReturn: a.minRawReturn,
+            daMode: a.daMode,
+            daCommitment: a.daCommitment
+        });
     }
 
     function _mkIntent(

@@ -114,8 +114,8 @@ contract PAER is IPAER {
     mapping(bytes32 => address) public override vaultOf;
     mapping(bytes32 => bytes32) public override policyRootOf;
     mapping(bytes32 => uint256) public override leafMaskOf;
-    mapping(bytes32 => bytes32) public override rootMandateOf;
-    mapping(bytes32 => bytes32) public override rotationRootOf;
+    mapping(bytes32 => bytes32) internal _rootMandate;
+    mapping(bytes32 => bytes32) internal _rotationRoot;
     mapping(bytes32 => bytes32) public override parentOf;
     mapping(bytes32 => bytes32) public override predecessorOf;
     mapping(bytes32 => bytes32) public override successorOf;
@@ -186,8 +186,8 @@ contract PAER is IPAER {
         if ((parentCfg & MASK_LIVE) != FLAG_ACTIVE) revert MandateNotLive(p.parentMandateId, parentCfg);
 
         uint8 parentDepth = uint8((parentCfg >> 5) & 0x07);
-        bytes32 rootId = rootMandateOf[p.parentMandateId];
-        if (parentDepth >= MAX_DEPTH || _familyMembers[rootId].length >= MAX_FAMILY_MEMBERS) {
+        bytes32 rootId = rootMandateOf(p.parentMandateId);
+        if (parentDepth >= MAX_DEPTH || _familyMembers[rootId].length + 1 >= MAX_FAMILY_MEMBERS) {
             revert MaxDepthOrFamilyExceeded();
         }
         if ((p.childCfgFlags & ~USER_CFG_MASK) != 0) revert InvalidSchemeOrKey(p.childAlg);
@@ -285,9 +285,9 @@ contract PAER is IPAER {
         bytes4 sel = _validateCalldataAndIndirectLock(cfg, intent.callValue, leaf, targetCalldata);
         bytes32 resolvedDaPtr = _resolveAndValidateDA(intent.daMode, intent.daCommitment, daAux);
 
-        address watchedSpender = (sel == SEL_ERC20_APPROVE && leaf.spendAsset == leaf.target)
-            ? leaf.recipient
-            : leaf.target;
+        address watchedSpender = (leaf.spendAsset != address(0) && leaf.spendAsset == leaf.target)
+            ? (leaf.recipient != address(0) ? leaf.recipient : leaf.target)
+            : address(0);
         (uint256 spendPre, uint256 allowPre, uint256 retPre) =
             _snapshotPreState(intent.mandateId, vault, leaf.spendAsset, leaf.returnAsset, watchedSpender);
 
@@ -495,7 +495,7 @@ contract PAER is IPAER {
     ) internal {
         uint64 newSpend = uint64(packed >> 56) + spendDelta;
         if (newSpend > guard.maxCumSpend) revert SpendCapExceeded(mandateId, newSpend, guard.maxCumSpend);
-        _syncAncestors(mandateId, spendDelta, 0, false);
+        if ((cfg & 0x00E0) != 0) _syncAncestors(mandateId, spendDelta, 0, false);
 
         uint24 newBreaches = uint24(packed >> 32) + breachDelta;
         uint32 finalCfg = cfg;
@@ -518,8 +518,8 @@ contract PAER is IPAER {
     ) external override {
         bytes32 idA = rcptA.mandateId;
         bytes32 idB = rcptB.mandateId;
-        bytes32 rotRootA = rotationRootOf[idA];
-        if (rotRootA == bytes32(0) || rotRootA != rotationRootOf[idB]) revert FraudProofInvalid();
+        bytes32 rotRootA = rotationRootOf(idA);
+        if (rotRootA == bytes32(0) || rotRootA != rotationRootOf(idB)) revert FraudProofInvalid();
         if (rcptA.seq == 0 || rcptA.seq != rcptB.seq) revert FraudProofInvalid();
 
         bytes32 shA = _structHashReceipt(rcptA);
@@ -529,7 +529,7 @@ contract PAER is IPAER {
         if (!_verifySig(idA, uint32(_packedState[idA]), _hashTypedData(shA), sigA)) revert FraudProofInvalid();
         if (!_verifySig(idB, uint32(_packedState[idB]), _hashTypedData(shB), sigB)) revert FraudProofInvalid();
 
-        _slashFamily(rootMandateOf[idA], idA, rcptA.seq, FRAUD_EQUIVOCATION);
+        _slashFamily(rootMandateOf(idA), idA, rcptA.seq, FRAUD_EQUIVOCATION);
     }
 
     function challengePolicyViolationReceipt(
@@ -537,7 +537,7 @@ contract PAER is IPAER {
         bytes calldata agentSig
     ) external override {
         bytes32 mandateId = rcpt.mandateId;
-        bytes32 rootId = rootMandateOf[mandateId];
+        bytes32 rootId = rootMandateOf(mandateId);
         if (rootId == bytes32(0)) revert FraudProofInvalid();
 
         uint32 cfg = uint32(_packedState[mandateId]);
@@ -569,8 +569,8 @@ contract PAER is IPAER {
         if ((oldCfg & MASK_LIVE) != FLAG_ACTIVE) revert MandateNotLive(oldMandateId, oldCfg);
 
         uint8 rotCount = uint8(oldCfg >> 24);
-        bytes32 rootId = rootMandateOf[oldMandateId];
-        if (rotCount >= MAX_ROTATIONS || _familyMembers[rootId].length >= MAX_FAMILY_MEMBERS) {
+        bytes32 rootId = rootMandateOf(oldMandateId);
+        if (rotCount >= MAX_ROTATIONS || _familyMembers[rootId].length + 1 >= MAX_FAMILY_MEMBERS) {
             revert MaxRotationsExceeded(oldMandateId);
         }
         if (newRehashSha256 && newAlg != ALG_SECP256R1) revert InvalidSchemeOrKey(newAlg);
@@ -629,9 +629,9 @@ contract PAER is IPAER {
         address cp = _counterparty[oldMandateId];
         if (cp != address(0)) _counterparty[newMandateId] = cp;
 
-        rootMandateOf[newMandateId]  = rootId;
-        rotationRootOf[newMandateId] = rotationRootOf[oldMandateId];
-        parentOf[newMandateId]       = parentOf[oldMandateId];
+        _rootMandate[newMandateId]   = rootId;
+        _rotationRoot[newMandateId]  = rotationRootOf(oldMandateId);
+        if ((oldCfg & 0x00E0) != 0) parentOf[newMandateId] = parentOf[oldMandateId];
         predecessorOf[newMandateId]  = oldMandateId;
         successorOf[oldMandateId]    = newMandateId;
         _familyMembers[rootId].push(newMandateId);
@@ -682,6 +682,18 @@ contract PAER is IPAER {
     // =========================================================================
     // 5. View Getters & Pure Positional Policy Merkle Verifier
     // =========================================================================
+
+    function rootMandateOf(bytes32 mandateId) public view override returns (bytes32) {
+        if (_packedState[mandateId] == 0) return bytes32(0);
+        bytes32 r = _rootMandate[mandateId];
+        return r == bytes32(0) ? mandateId : r;
+    }
+
+    function rotationRootOf(bytes32 mandateId) public view override returns (bytes32) {
+        if (_packedState[mandateId] == 0) return bytes32(0);
+        bytes32 r = _rotationRoot[mandateId];
+        return r == bytes32(0) ? mandateId : r;
+    }
 
     function getMandateState(bytes32 mandateId) external view override returns (PackedMandateState memory s) {
         uint256 p = _packedState[mandateId];
@@ -789,10 +801,11 @@ contract PAER is IPAER {
         leafMaskOf[mandateId]   = leafMask;
         if (counterparty != address(0)) _counterparty[mandateId] = counterparty;
 
-        rootMandateOf[mandateId]  = rootId;
-        rotationRootOf[mandateId] = mandateId;
+        if (rootId != mandateId) {
+            _rootMandate[mandateId] = rootId;
+            _familyMembers[rootId].push(mandateId);
+        }
         if (parentId != bytes32(0)) parentOf[mandateId] = parentId;
-        _familyMembers[rootId].push(mandateId);
 
         _packedGuard[mandateId] = packedGuard;
         uint32 cfg = _buildCfg(alg, scaleExp, depth, 0, cfgFlags);
@@ -914,7 +927,7 @@ contract PAER is IPAER {
         uint64 newSpend = uint64(packed >> 56) + qSpend;
         if (newSpend > guard.maxCumSpend) revert SpendCapExceeded(intent.mandateId, newSpend, guard.maxCumSpend);
 
-        _syncAncestors(intent.mandateId, qSpend, 0, false);
+        if ((cfg & 0x00E0) != 0) _syncAncestors(intent.mandateId, qSpend, 0, false);
 
         bytes32 deltaHash;
         (deltaHash, newHead) = _computeDeltaAndHead(
@@ -1084,6 +1097,25 @@ contract PAER is IPAER {
         }
     }
 
+    function _readBalances(
+        address vault,
+        address spendAsset,
+        address returnAsset,
+        address watchedSpender
+    ) private view returns (uint256 spendBal, uint256 allowBal, uint256 retBal) {
+        if (spendAsset == address(0)) {
+            spendBal = vault.balance;
+        } else {
+            spendBal = IERC20Minimal(spendAsset).balanceOf(vault);
+            if (watchedSpender != address(0)) allowBal = IERC20Minimal(spendAsset).allowance(vault, watchedSpender);
+        }
+        if (returnAsset != address(0)) {
+            retBal = returnAsset == NATIVE_RETURN_SENTINEL
+                ? vault.balance
+                : IERC20Minimal(returnAsset).balanceOf(vault);
+        }
+    }
+
     function _snapshotPreState(
         bytes32 mandateId,
         address vault,
@@ -1091,17 +1123,7 @@ contract PAER is IPAER {
         address returnAsset,
         address watchedSpender
     ) internal returns (uint256 spendPre, uint256 allowPre, uint256 retPre) {
-        if (spendAsset == address(0)) {
-            spendPre = vault.balance;
-        } else {
-            spendPre = IERC20Minimal(spendAsset).balanceOf(vault);
-            if (watchedSpender != address(0)) allowPre = IERC20Minimal(spendAsset).allowance(vault, watchedSpender);
-        }
-        if (returnAsset != address(0)) {
-            retPre = returnAsset == NATIVE_RETURN_SENTINEL
-                ? vault.balance
-                : IERC20Minimal(returnAsset).balanceOf(vault);
-        }
+        (spendPre, allowPre, retPre) = _readBalances(vault, spendAsset, returnAsset, watchedSpender);
         uint256 sAssetU = uint256(uint160(spendAsset));
         assembly ("memory-safe") {
             tstore(TSLOT_MANDATE_ID, mandateId)
@@ -1121,20 +1143,11 @@ contract PAER is IPAER {
         uint256 allowPre,
         uint256 retPre
     ) internal view returns (uint256 effOutflow, uint256 retInflow) {
-        uint256 spendPost;
-        uint256 allowPost;
-        if (spendAsset == address(0)) {
-            spendPost = vault.balance;
-        } else {
-            spendPost = IERC20Minimal(spendAsset).balanceOf(vault);
-            if (watchedSpender != address(0)) allowPost = IERC20Minimal(spendAsset).allowance(vault, watchedSpender);
-        }
+        (uint256 spendPost, uint256 allowPost, uint256 retPost) =
+            _readBalances(vault, spendAsset, returnAsset, watchedSpender);
         effOutflow = (spendPre > spendPost ? spendPre - spendPost : 0)
             + (allowPost > allowPre ? allowPost - allowPre : 0);
         if (returnAsset != address(0)) {
-            uint256 retPost = returnAsset == NATIVE_RETURN_SENTINEL
-                ? vault.balance
-                : IERC20Minimal(returnAsset).balanceOf(vault);
             retInflow = retPost > retPre ? retPost - retPre : 0;
         }
     }
@@ -1156,6 +1169,7 @@ contract PAER is IPAER {
         if (_familySlashed[rootId]) return;
         _familySlashed[rootId] = true;
 
+        _packedState[rootId] = (_packedState[rootId] & ~uint256(FLAG_ACTIVE)) | uint256(FLAG_SLASHED);
         bytes32[] storage members = _familyMembers[rootId];
         uint256 len = members.length;
         for (uint256 i = 0; i < len; ++i) {

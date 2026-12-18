@@ -828,8 +828,18 @@ contract PAERBench is Test {
             daCommitment: sha256("cid-7710")
         });
         bytes memory terms = abi.encode(paer.rotationRootOf(idR17710));
+        ERC7710ReceiptEnforcer.CompactIntent memory ci = ERC7710ReceiptEnforcer.CompactIntent({
+            mandateId: intent.mandateId,
+            seq: intent.seq,
+            prevReceiptHead: intent.prevReceiptHead,
+            intentHash: intent.intentHash,
+            maxRawOutflow: intent.maxRawOutflow,
+            minRawReturn: intent.minRawReturn,
+            daMode: intent.daMode,
+            daCommitment: intent.daCommitment
+        });
         bytes memory args  = abi.encode(
-            intent,
+            ci,
             _leaf4(0),
             _proof4(0),
             _signP256(PK_R1_7710, _intentDig(intent), false)

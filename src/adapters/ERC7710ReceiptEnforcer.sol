@@ -6,8 +6,22 @@ import {ICaveatEnforcer, IERC20Minimal} from "../interfaces/IExternalStandards.s
 
 /// @title ERC7710ReceiptEnforcer — ERC-7710 / EIP-7702 Caveat Enforcer Adapter for PAER
 /// @notice Bridges ERC-7710 DelegationManager `beforeHook` / `afterHook` execution into PAER's
-///         O(1) authority-closed receipt chain using EIP-1153 transient balance/allowance snapshots.
+///         O(1) authority-closed receipt chain using EIP-1153 transient snapshots and calldata-deduplicated
+///         `CompactIntent` reconstruction from ERC-7579 `executionCalldata`.
 contract ERC7710ReceiptEnforcer is ICaveatEnforcer {
+    /// @notice Deduplicated intent payload omitting `target`, `callValue`, and `calldataHash`
+    ///         (reconstructed directly from ERC-7579 `executionCalldata` to save 96 B of ABI calldata).
+    struct CompactIntent {
+        bytes32 mandateId;
+        uint64  seq;
+        bytes32 prevReceiptHead;
+        bytes32 intentHash;
+        uint256 maxRawOutflow;
+        uint256 minRawReturn;
+        uint8   daMode;
+        bytes32 daCommitment;
+    }
+
     IPAER   public immutable paer;
     address public immutable delegationManager;
 
@@ -58,26 +72,23 @@ contract ERC7710ReceiptEnforcer is ICaveatEnforcer {
     ) external override {
         if (msg.sender != delegationManager) revert OnlyDelegationManager(msg.sender);
         if (mode != bytes32(0)) revert UnsupportedExecutionMode(mode);
-        if (terms.length != 32 || executionCalldata.length < 52) revert MalformedExecutionCalldata();
+        if (terms.length != 32 || executionCalldata.length < 52 || args.length < 608) {
+            revert MalformedExecutionCalldata();
+        }
 
         uint256 locked;
         assembly ("memory-safe") { locked := tload(TSLOT_HOOK_LOCK) }
         if (locked != 0) revert HookReentrancyOrMismatch();
 
         bytes32 pinnedRotRoot = abi.decode(terms, (bytes32));
-        (
-            IPAER.ActionIntent memory intent,
-            IPAER.PolicyLeaf memory leaf,
-            bytes32[] memory _unusedProof,
-            bytes memory _unusedSig
-        ) = abi.decode(args, (IPAER.ActionIntent, IPAER.PolicyLeaf, bytes32[], bytes));
-        _unusedProof;
-        _unusedSig;
+        // Static-prefix decode: CompactIntent (8 words = 256 B) + PolicyLeaf (9 words = 288 B) = 544 B
+        (CompactIntent memory ci, IPAER.PolicyLeaf memory leaf) =
+            abi.decode(args[0:544], (CompactIntent, IPAER.PolicyLeaf));
 
         if (
             pinnedRotRoot == bytes32(0)
-                || paer.rotationRootOf(intent.mandateId) != pinnedRotRoot
-                || paer.vaultOf(intent.mandateId) != delegator
+                || paer.rotationRootOf(ci.mandateId) != pinnedRotRoot
+                || paer.vaultOf(ci.mandateId) != delegator
         ) {
             revert MandateDelegatorMismatch(pinnedRotRoot, delegator);
         }
@@ -85,43 +96,20 @@ contract ERC7710ReceiptEnforcer is ICaveatEnforcer {
         address execTarget = address(bytes20(executionCalldata[0:20]));
         uint256 execValue  = uint256(bytes32(executionCalldata[20:52]));
         bytes calldata innerData = executionCalldata[52:];
+        if (execTarget != leaf.target) revert ExecutionIntentMismatch();
 
-        if (
-            execTarget != intent.target
-                || execTarget != leaf.target
-                || execValue != intent.callValue
-                || keccak256(innerData) != intent.calldataHash
-        ) {
-            revert ExecutionIntentMismatch();
-        }
+        IPAER.PackedMandateState memory st = paer.getMandateState(ci.mandateId);
+        _validateInnerCalldata(st.cfg, execValue, leaf, innerData);
 
-        IPAER.PackedMandateState memory st = paer.getMandateState(intent.mandateId);
-        bytes4 sel = _validateInnerCalldata(st.cfg, execValue, leaf, innerData);
+        address watchedSpender = (leaf.spendAsset != address(0) && leaf.spendAsset == leaf.target)
+            ? (leaf.recipient != address(0) ? leaf.recipient : leaf.target)
+            : address(0);
 
-        address watchedSpender = (sel == SEL_ERC20_APPROVE && leaf.spendAsset == leaf.target)
-            ? leaf.recipient
-            : leaf.target;
-
-        uint256 spendPre;
-        uint256 allowPre;
-        uint256 retPre;
-
-        if (leaf.spendAsset == address(0)) {
-            spendPre = delegator.balance;
-        } else {
-            spendPre = IERC20Minimal(leaf.spendAsset).balanceOf(delegator);
-            if (watchedSpender != address(0)) {
-                allowPre = IERC20Minimal(leaf.spendAsset).allowance(delegator, watchedSpender);
-            }
-        }
-        if (leaf.returnAsset != address(0)) {
-            retPre = leaf.returnAsset == NATIVE_RETURN_SENTINEL
-                ? delegator.balance
-                : IERC20Minimal(leaf.returnAsset).balanceOf(delegator);
-        }
+        (uint256 spendPre, uint256 allowPre, uint256 retPre) =
+            _readBalances(delegator, leaf.spendAsset, leaf.returnAsset, watchedSpender);
 
         bytes32 ctxHash = keccak256(
-            abi.encode(delegationHash, delegator, keccak256(terms), keccak256(args), keccak256(executionCalldata))
+            abi.encode(delegationHash, delegator, pinnedRotRoot, keccak256(args), keccak256(executionCalldata))
         );
         uint256 wSpenderU = uint256(uint160(watchedSpender));
 
@@ -171,45 +159,67 @@ contract ERC7710ReceiptEnforcer is ICaveatEnforcer {
             tstore(TSLOT_WATCH_SPEND, 0)
         }
 
+        bytes32 pinnedRotRoot = abi.decode(terms, (bytes32));
         bytes32 expectedCtx = keccak256(
-            abi.encode(delegationHash, delegator, keccak256(terms), keccak256(args), keccak256(executionCalldata))
+            abi.encode(delegationHash, delegator, pinnedRotRoot, keccak256(args), keccak256(executionCalldata))
         );
         if (locked != 1 || storedCtx != expectedCtx) revert HookReentrancyOrMismatch();
 
         (
-            IPAER.ActionIntent memory intent,
+            CompactIntent memory ci,
             IPAER.PolicyLeaf memory leaf,
             bytes32[] memory policyProof,
             bytes memory agentSig
-        ) = abi.decode(args, (IPAER.ActionIntent, IPAER.PolicyLeaf, bytes32[], bytes));
+        ) = abi.decode(args, (CompactIntent, IPAER.PolicyLeaf, bytes32[], bytes));
 
+        address execTarget = address(bytes20(executionCalldata[0:20]));
+        uint256 execValue  = uint256(bytes32(executionCalldata[20:52]));
         bytes calldata innerData = executionCalldata[52:];
         bytes4 sel = innerData.length == 0 ? bytes4(0) : bytes4(innerData[0:4]);
 
-        address watchedSpender = address(uint160(wSpenderU));
-        uint256 spendPost;
-        uint256 allowPost;
-        if (leaf.spendAsset == address(0)) {
-            spendPost = delegator.balance;
-        } else {
-            spendPost = IERC20Minimal(leaf.spendAsset).balanceOf(delegator);
-            if (watchedSpender != address(0)) {
-                allowPost = IERC20Minimal(leaf.spendAsset).allowance(delegator, watchedSpender);
-            }
-        }
+        IPAER.ActionIntent memory intent = IPAER.ActionIntent({
+            mandateId: ci.mandateId,
+            seq: ci.seq,
+            prevReceiptHead: ci.prevReceiptHead,
+            intentHash: ci.intentHash,
+            target: execTarget,
+            callValue: execValue,
+            calldataHash: keccak256(innerData),
+            maxRawOutflow: ci.maxRawOutflow,
+            minRawReturn: ci.minRawReturn,
+            daMode: ci.daMode,
+            daCommitment: ci.daCommitment
+        });
+
+        (uint256 spendPost, uint256 allowPost, uint256 retPost) =
+            _readBalances(delegator, leaf.spendAsset, leaf.returnAsset, address(uint160(wSpenderU)));
 
         uint256 effOutflow = (spendPre > spendPost ? spendPre - spendPost : 0)
             + (allowPost > allowPre ? allowPost - allowPre : 0);
-
-        uint256 retInflow;
-        if (leaf.returnAsset != address(0)) {
-            uint256 retPost = leaf.returnAsset == NATIVE_RETURN_SENTINEL
-                ? delegator.balance
-                : IERC20Minimal(leaf.returnAsset).balanceOf(delegator);
-            retInflow = retPost > retPre ? retPost - retPre : 0;
-        }
+        uint256 retInflow = (leaf.returnAsset != address(0) && retPost > retPre) ? (retPost - retPre) : 0;
 
         paer.commitEnforcedAction(intent, leaf, policyProof, sel, effOutflow, retInflow, agentSig);
+    }
+
+    function _readBalances(
+        address delegator,
+        address spendAsset,
+        address returnAsset,
+        address watchedSpender
+    ) private view returns (uint256 spendBal, uint256 allowBal, uint256 retBal) {
+        if (spendAsset == address(0)) {
+            spendBal = delegator.balance;
+        } else {
+            spendBal = IERC20Minimal(spendAsset).balanceOf(delegator);
+            if (watchedSpender != address(0)) {
+                allowBal = IERC20Minimal(spendAsset).allowance(delegator, watchedSpender);
+            }
+        }
+        if (returnAsset != address(0)) {
+            retBal = returnAsset == NATIVE_RETURN_SENTINEL
+                ? delegator.balance
+                : IERC20Minimal(returnAsset).balanceOf(delegator);
+        }
     }
 
     function _validateInnerCalldata(
