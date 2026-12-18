@@ -66,8 +66,7 @@ contract PAER is IPAER {
 
     uint256 internal constant K1_HALF_N =
         0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0;
-    uint256 internal constant R1_P =
-        0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff;
+    uint256 internal constant R1_P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff;
     uint256 internal constant R1_B =
         0x5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b;
     uint256 internal constant R1_N =

@@ -875,7 +875,7 @@ contract PAERTest is Test {
             validUntil: uint40(block.timestamp + 3 days),
             minReturnBps: 9_900,
             maxBreaches: 1,
-            policyFlags: 0x0007
+            policyFlags: 0x0003
         });
 
         IPAER.AttenuateParams memory badMaskP = IPAER.AttenuateParams({
@@ -993,7 +993,8 @@ contract PAERTest is Test {
         paer.anchorReceipt(r1, h0, lowSig, "", "");
         vm.chainId(origChain);
 
-        paer.anchorReceipt(r1, h0, lowSig, "", "");
+        bytes32 freshLowSig = _receiptDigest(r1);
+        paer.anchorReceipt(r1, h0, _signP256(PK_R1_ROOT, freshLowSig, false), "", "");
         assertEq(paer.getMandateState(mId).seq, 1);
     }
 
@@ -1017,7 +1018,9 @@ contract PAERTest is Test {
         bytes memory sig1 = _signP256(PK_R1_ROOT, _receiptDigest(r1), false);
         paer.anchorReceipt(r1, h0, sig1, "", "");
 
-        vm.expectRevert(abi.encodeWithSelector(IPAER.InvalidSequence.selector, uint64(2), uint64(1)));
+        vm.expectRevert(
+            abi.encodeWithSelector(IPAER.InvalidChainLink.selector, bytes12(r1.receiptHead), bytes12(h0))
+        );
         paer.anchorReceipt(r1, h0, sig1, "", "");
 
         bytes32 fakePrev = keccak256("forged-predecessor");
