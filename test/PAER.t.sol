@@ -467,9 +467,10 @@ contract PAERTest is Test {
         assertTrue(paer.isAgentKeyRegistered(0x01, pkK1));
         assertTrue(mK1 != bytes32(0));
 
+        address noCodeAddr = makeAddr("noCode");
         vm.expectRevert(abi.encodeWithSelector(IPAER.InvalidSchemeOrKey.selector, uint8(0x03)));
         paer.registerMandate(
-            0x03, 6, STD_LOCKS, abi.encodePacked(makeAddr("noCode")), principalEOA, address(vault), address(0), polRoot, 0x0f, g, bytes32("S5")
+            0x03, 6, STD_LOCKS, abi.encodePacked(noCodeAddr), principalEOA, address(vault), address(0), polRoot, 0x0f, g, bytes32("S5")
         );
 
         bytes32 m1271 = paer.registerMandate(
@@ -698,7 +699,7 @@ contract PAERTest is Test {
         paer.anchorReceipt(r0, prev, _signP256(PK_R1_ROOT, _receiptDigest(r0), false), "", "");
         prev = r0.receiptHead;
 
-        bytes memory transcript = bytes("{"tool":"x402.fetch","cost_usdc":15}");
+        bytes memory transcript = bytes('{"tool":"x402.fetch","cost_usdc":15}');
         IPAER.ExecutionReceipt memory r1 = _buildReceipt(mId, 2, prev, keccak256("i1"), keccak256("d1"), 15, 0x03, 0x01, keccak256(transcript));
         bytes memory sig1 = _signP256(PK_R1_ROOT, _receiptDigest(r1), false);
         vm.expectRevert(
@@ -1160,8 +1161,9 @@ contract PAERTest is Test {
         );
         bytes memory sigChild2 = _signP256(PK_R1_ROOT + 80, _intentDigest(iChild2), false);
         bytes32[] memory proof1 = _policyProof(leaves, 1);
+        uint32 pausedRootCfg = paer.getMandateState(rootRotId).cfg;
         vm.expectRevert(
-            abi.encodeWithSelector(IPAER.AncestorMandateNotLive.selector, rootRotId, paer.getMandateState(rootRotId).cfg)
+            abi.encodeWithSelector(IPAER.AncestorMandateNotLive.selector, rootRotId, pausedRootCfg)
         );
         paer.executeWithReceipt(iChild2, leaves[1], proof1, xfer250, sigChild2, "", "");
 
@@ -1394,7 +1396,7 @@ contract PAERTest is Test {
         bytes32 h1 = _intentHeadAfter(s1, leaves[0], MockDirectSwapPool.swapExact.selector, 200e6, 0.102 ether, 200);
 
         bytes memory appCall = abi.encodeCall(IERC20Minimal.approve, (address(swapPool), 150e6));
-        bytes memory daStep2 = bytes("{"step":2,"allowance_usdc":150}");
+        bytes memory daStep2 = bytes('{"step":2,"allowance_usdc":150}');
         IPAER.ActionIntent memory s2 = IPAER.ActionIntent({
             mandateId: mId,
             seq: 2,

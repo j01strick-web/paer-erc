@@ -68,8 +68,11 @@ contract ERC7710ReceiptEnforcer is ICaveatEnforcer {
         (
             IPAER.ActionIntent memory intent,
             IPAER.PolicyLeaf memory leaf,
-            ,
+            bytes32[] memory _unusedProof,
+            bytes memory _unusedSig
         ) = abi.decode(args, (IPAER.ActionIntent, IPAER.PolicyLeaf, bytes32[], bytes));
+        _unusedProof;
+        _unusedSig;
 
         if (
             pinnedRotRoot == bytes32(0)

@@ -433,7 +433,7 @@ contract PAER is IPAER {
         uint24 curBreaches = uint24(packed >> 32);
         uint64 batchDelta  = 0;
         bytes32 runningHead = initialPrevHead;
-        bytes calldata emptySig = daAuxs[0][0:0];
+        bytes calldata emptySig = msg.data[0:0];
 
         for (uint256 i = 0; i < m; ++i) {
             ExecutionReceipt calldata r = rcpts[i];

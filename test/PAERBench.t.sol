@@ -615,7 +615,7 @@ contract PAERBench is Test {
             PAER.executeWithReceipt,
             (
                 intent,
-                fourLeaves[0],
+                _leaf4(0),
                 _proof4(0),
                 swapData,
                 _signP256(PK_R1_SYNC_SWAP, _intentDig(intent), false),
@@ -644,7 +644,7 @@ contract PAERBench is Test {
             PAER.executeWithReceipt,
             (
                 intent,
-                fourLeaves[2],
+                _leaf4(2),
                 _proof4(2),
                 "",
                 _signK1(PK_K1_SYNC_ETH, _intentDig(intent)),
@@ -674,7 +674,7 @@ contract PAERBench is Test {
             PAER.executeWithReceipt,
             (
                 intent,
-                fourLeaves[1],
+                _leaf4(1),
                 _proof4(1),
                 xferData,
                 _signP256(PK_R1_EXEC_CHILD, _intentDig(intent), false),
@@ -830,13 +830,13 @@ contract PAERBench is Test {
         bytes memory terms = abi.encode(paer.rotationRootOf(idR17710));
         bytes memory args  = abi.encode(
             intent,
-            fourLeaves[0],
+            _leaf4(0),
             _proof4(0),
             _signP256(PK_R1_7710, _intentDig(intent), false)
         );
         bytes memory cd = abi.encodeCall(
             MockDelegationManager.redeemSingle,
-            (enforcer7710, terms, args, bytes32(0), execCd, keccak256("del-paer"), address(vault))
+            (ICaveatEnforcer(enforcer7710), terms, args, bytes32(0), execCd, keccak256("del-paer"), address(vault))
         );
         _measureAndLog("17 ERC7710 + PAER (1 enforcer + chained receipt)", address(delMgr), cd, 1);
     }
@@ -1061,6 +1061,10 @@ contract PAERBench is Test {
         IPAER.PolicyLeaf[] memory mem = new IPAER.PolicyLeaf[](4);
         for (uint256 i = 0; i < 4; ++i) mem[i] = fourLeaves[i];
         fourRoot = _merkleRoot(mem);
+    }
+
+    function _leaf4(uint256 idx) internal view returns (IPAER.PolicyLeaf memory) {
+        return fourLeaves[idx];
     }
 
     function _proof4(uint256 idx) internal view returns (bytes32[] memory) {
