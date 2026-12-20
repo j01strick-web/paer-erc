@@ -4,7 +4,7 @@ pragma solidity ^0.8.31;
 import {IPAER, IPAERSlashHook, IPAERVault} from "./interfaces/IPAER.sol";
 import {IERC20Minimal} from "./interfaces/IExternalStandards.sol";
 
-/// @title PAER Ã¢â‚¬â€ Policy-Bound Autonomous Agent Execution Receipt Registry
+/// @title PAER -- Policy-Bound Autonomous Agent Execution Receipt Registry
 /// @notice Reference post-Fusaka (`EIP-7951` `0x100` & `EIP-1153` `TSTORE`) implementation of `IPAER`.
 contract PAER is IPAER {
     uint8 internal constant ALG_SECP256K1 = 0x01;

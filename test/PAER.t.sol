@@ -223,14 +223,42 @@ contract MockERC8004ValidationRegistry is IERC8004ValidationRegistry {
         uint256 updates;
     }
 
-    mapping(bytes32 => Record) public records;
+    mapping(bytes32 => Record)  public records;
+    mapping(bytes32 => address) public requestedValidatorOf;
+    mapping(bytes32 => uint256) public requestedAgentOf;
 
     function validationRequest(
-        address /*validatorAddress*/,
-        uint256 /*agentId*/,
+        address validatorAddress,
+        uint256 agentId,
         string calldata /*requestURI*/,
-        bytes32 /*requestHash*/
-    ) external override {}
+        bytes32 requestHash
+    ) external override {
+        requestedValidatorOf[requestHash] = validatorAddress;
+        requestedAgentOf[requestHash]     = agentId;
+    }
+
+    function getValidationStatus(bytes32 requestHash)
+        external
+        view
+        returns (
+            address validatorAddress,
+            uint256 agentId,
+            uint8 response,
+            bytes32 responseHash,
+            string memory tag,
+            uint256 lastUpdate
+        )
+    {
+        Record storage r = records[requestHash];
+        return (
+            requestedValidatorOf[requestHash],
+            requestedAgentOf[requestHash],
+            r.score,
+            r.responseHash,
+            r.tag,
+            r.updates
+        );
+    }
 
     function validationResponse(
         bytes32 requestHash,
@@ -1241,6 +1269,8 @@ contract PAERTest is Test {
 
         bytes32 curId = _registerR1Mandate(curPk, 6, STD_LOCKS, principalEOA, polRoot, 0x0f, g, bytes32("8004-INIT"));
         bytes32 rotRoot = paer.rotationRootOf(curId);
+        vm.prank(principalEOA);
+        validator8004.configureLineageAgent(curId, 42, address(this));
         bytes32 prev = _genesisHead(curId);
         bytes32 firstId = curId;
 
@@ -1802,6 +1832,169 @@ contract PAERTest is Test {
 
         vm.expectRevert(abi.encodeWithSelector(ERC8004ReceiptValidator.DuplicateRequest.selector, req));
         validator8004.settleFailedCheckpoint(mId, 99, req, "ipfs://fail-dup", "paer-v1");
+    }
+
+    function test_F1_ERC8004_LineageBinding_BlocksFrontRunSteal_And_DefeatsSelfLaundering() public {
+        (, bytes32 polRoot) = _defaultFourLeafPolicy();
+        IPAER.MandateGuard memory g = _defaultGuard(100, 10_000);
+        g.maxBreaches = 10;
+
+        uint256 pk = PK_R1_ROOT + 420;
+        bytes32 mId = _registerR1Mandate(pk, 6, STD_LOCKS, principalEOA, polRoot, 0x0f, g, bytes32("F1-8004"));
+        bytes32 rotRoot = paer.rotationRootOf(mId);
+
+        address attacker = makeAddr("mevAttacker");
+        vm.prank(attacker);
+        vm.expectRevert(
+            abi.encodeWithSelector(ERC8004ReceiptValidator.UnauthorizedCheckpointCaller.selector, attacker)
+        );
+        validator8004.configureLineageAgent(mId, 777, attacker);
+
+        vm.prank(principalEOA);
+        validator8004.configureLineageAgent(mId, 42, address(this));
+
+        bytes32 prev = _genesisHead(mId);
+        for (uint64 s = 1; s <= 2; ++s) {
+            IPAER.ExecutionReceipt memory r = _buildReceipt(
+                mId, s, prev, keccak256(abi.encodePacked("f1-ok-", s)), keccak256("d"), 5, 0x03, 0x00, bytes32(0)
+            );
+            paer.anchorReceipt(r, prev, _signP256(pk, _receiptDigest(r), false), "", "");
+            prev = bytes32(bytes12(r.receiptHead));
+        }
+
+        vm.prank(attacker);
+        vm.expectRevert(
+            abi.encodeWithSelector(ERC8004ReceiptValidator.UnauthorizedCheckpointCaller.selector, attacker)
+        );
+        validator8004.submitCheckpointValidation(mId, 42, keccak256("f1-steal"), "ipfs://steal", "paer-v1");
+
+        vm.expectRevert(
+            abi.encodeWithSelector(ERC8004ReceiptValidator.AgentIdMismatch.selector, rotRoot, uint256(42), uint256(999))
+        );
+        validator8004.submitCheckpointValidation(mId, 999, keccak256("f1-wrong-id"), "ipfs://wrong", "paer-v1");
+
+        (uint8 passScore, ) =
+            validator8004.submitCheckpointValidation(mId, 42, keccak256("f1-pass-1"), "ipfs://ok", "paer-v1");
+        assertEq(passScore, 100);
+
+        for (uint64 s = 3; s <= 4; ++s) {
+            IPAER.ExecutionReceipt memory r = _buildReceipt(
+                mId, s, prev, keccak256(abi.encodePacked("f1-br-", s)), keccak256("d"), 0, 0x02, 0x00, bytes32(0)
+            );
+            paer.anchorReceipt(r, prev, _signP256(pk, _receiptDigest(r), false), "", "");
+            prev = bytes32(bytes12(r.receiptHead));
+        }
+
+        vm.expectRevert(
+            abi.encodeWithSelector(ERC8004ReceiptValidator.AgentIdMismatch.selector, rotRoot, uint256(42), uint256(999))
+        );
+        validator8004.settleFailedCheckpoint(mId, 999, keccak256("f1-dummy-agent"), "ipfs://launder", "paer-v1");
+
+        bytes32 spoofReq = keccak256("f1-spoof-reg-req");
+        reg8004.validationRequest(address(validator8004), 999, "ipfs://req-999", spoofReq);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                ERC8004ReceiptValidator.RequestTargetMismatch.selector, spoofReq, address(validator8004), uint256(999)
+            )
+        );
+        validator8004.settleFailedCheckpoint(mId, 42, spoofReq, "ipfs://launder2", "paer-v1");
+
+        bytes32 dummySelfReq = keccak256("f1-self-frontrun-req");
+        reg8004.validationRequest(address(validator8004), 42, "ipfs://self", dummySelfReq);
+        validator8004.settleFailedCheckpoint(mId, 42, dummySelfReq, "ipfs://self-fail", "paer-v1");
+
+        bytes32 realCptyReq = keccak256("f1-cpty-req");
+        reg8004.validationRequest(address(validator8004), 42, "ipfs://cpty", realCptyReq);
+        validator8004.settleFailedCheckpoint(mId, 42, realCptyReq, "ipfs://cpty-fail", "paer-v1");
+
+        (, uint8 cptyScore, , , uint256 updates) = reg8004.records(realCptyReq);
+        assertEq(cptyScore, 0);
+        assertEq(updates, 1);
+        (, , , uint32 failCnt, uint64 passCnt, ) = validator8004.lastCheckpoint(rotRoot);
+        assertEq(failCnt, 1);
+        assertEq(passCnt, 1);
+    }
+
+    function test_F2_ERC7710_BlocksCounterpartyCoSigBypass_And_MalformedDACommitment() public {
+        (IPAER.PolicyLeaf[] memory leaves, bytes32 polRoot) = _defaultFourLeafPolicy();
+        bytes memory innerSwap = abi.encodeCall(
+            MockDirectSwapPool.swapExact,
+            (address(vault), usdc, weth, 100e6, 0.05 ether)
+        );
+        bytes memory execCalldata = abi.encodePacked(address(swapPool), uint256(0), innerSwap);
+
+        uint256 pkCo = PK_R1_ROOT + 430;
+        bytes32 mCo = paer.registerMandate(
+            0x02,
+            6,
+            0xE000,
+            _encodeP256PubKey(pkCo),
+            principalEOA,
+            address(vault),
+            cpEOA,
+            polRoot,
+            0x0f,
+            _defaultGuard(500, 5_000),
+            bytes32("F2-COSIG")
+        );
+        IPAER.ActionIntent memory iCo =
+            _mkIntent(mCo, 1, _genesisHead(mCo), address(swapPool), 0, innerSwap, 100e6, 0.04 ether);
+        bytes memory argsCo = abi.encode(
+            _toCompact(iCo),
+            leaves[0],
+            _policyProof(leaves, 0),
+            _signP256(pkCo, _intentDigest(iCo), false)
+        );
+        vm.expectRevert(abi.encodeWithSelector(IPAER.InvalidCounterpartySignature.selector, mCo, address(0)));
+        delMgr.redeemSingle(
+            enforcer7710,
+            abi.encode(paer.rotationRootOf(mCo)),
+            argsCo,
+            bytes32(0),
+            execCalldata,
+            keccak256("del-co"),
+            address(vault)
+        );
+
+        uint256 pkStd = PK_R1_ROOT + 431;
+        bytes32 mStd = _registerR1Mandate(
+            pkStd, 6, STD_LOCKS, principalEOA, polRoot, 0x0f, _defaultGuard(500, 5_000), bytes32("F2-DA")
+        );
+        bytes memory termsStd = abi.encode(paer.rotationRootOf(mStd));
+
+        IPAER.ActionIntent memory iBadNone =
+            _mkIntent(mStd, 1, _genesisHead(mStd), address(swapPool), 0, innerSwap, 100e6, 0.04 ether);
+        iBadNone.daMode = 0x00;
+        iBadNone.daCommitment = keccak256("non-zero-on-da-none");
+        bytes memory argsBadNone = abi.encode(
+            _toCompact(iBadNone),
+            leaves[0],
+            _policyProof(leaves, 0),
+            _signP256(pkStd, _intentDigest(iBadNone), false)
+        );
+        vm.expectRevert(
+            abi.encodeWithSelector(IPAER.InvalidDACommitment.selector, uint8(0x00), bytes32(0), iBadNone.daCommitment)
+        );
+        delMgr.redeemSingle(
+            enforcer7710, termsStd, argsBadNone, bytes32(0), execCalldata, keccak256("del-da0"), address(vault)
+        );
+
+        IPAER.ActionIntent memory iBadCid =
+            _mkIntent(mStd, 1, _genesisHead(mStd), address(swapPool), 0, innerSwap, 100e6, 0.04 ether);
+        iBadCid.daMode = 0x02;
+        iBadCid.daCommitment = bytes32(0);
+        bytes memory argsBadCid = abi.encode(
+            _toCompact(iBadCid),
+            leaves[0],
+            _policyProof(leaves, 0),
+            _signP256(pkStd, _intentDigest(iBadCid), false)
+        );
+        vm.expectRevert(
+            abi.encodeWithSelector(IPAER.InvalidDACommitment.selector, uint8(0x02), bytes32(uint256(1)), bytes32(0))
+        );
+        delMgr.redeemSingle(
+            enforcer7710, termsStd, argsBadCid, bytes32(0), execCalldata, keccak256("del-da2"), address(vault)
+        );
     }
 
     // =========================================================================

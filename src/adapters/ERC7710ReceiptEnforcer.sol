@@ -4,12 +4,12 @@ pragma solidity ^0.8.31;
 import {IPAER} from "../interfaces/IPAER.sol";
 import {ICaveatEnforcer, IERC20Minimal} from "../interfaces/IExternalStandards.sol";
 
-/// @title ERC7710ReceiptEnforcer — ERC-7710 / EIP-7702 Caveat Enforcer Adapter for PAER
+/// @title ERC7710ReceiptEnforcer -- ERC-7710 / EIP-7702 Caveat Enforcer Adapter for PAER
 /// @notice Bridges ERC-7710 DelegationManager `beforeHook` / `afterHook` execution into PAER's
 ///         O(1) authority-closed receipt chain using EIP-1153 transient snapshots and calldata-deduplicated
 ///         `CompactIntent` reconstruction from ERC-7579 `executionCalldata`.
 contract ERC7710ReceiptEnforcer is ICaveatEnforcer {
-    /// @notice Deduplicated intent payload omitting `target`, `callValue`, and `calldataHash`
+    /// @notice Deduplicated single-sig intent payload omitting `target`, `callValue`, and `calldataHash`
     ///         (reconstructed directly from ERC-7579 `executionCalldata` to save 96 B of ABI calldata).
     struct CompactIntent {
         bytes32 mandateId;
@@ -27,7 +27,11 @@ contract ERC7710ReceiptEnforcer is ICaveatEnforcer {
 
     address public constant NATIVE_RETURN_SENTINEL = 0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE;
 
-    uint32 internal constant FLAG_STRICT_INDIRECT_LOCK = 0x8000;
+    uint8 internal constant DA_NONE  = 0x00;
+    uint8 internal constant DA_CIDV1 = 0x02;
+
+    uint32 internal constant FLAG_REQUIRE_COUNTERPARTY_SIG = 0x2000;
+    uint32 internal constant FLAG_STRICT_INDIRECT_LOCK     = 0x8000;
 
     uint16 internal constant LEAF_ALLOW_BOUNDED_APPROVE = 0x0001;
     uint16 internal constant LEAF_PIN_FIRST_ARG_ADDR    = 0x0004;
@@ -108,6 +112,7 @@ contract ERC7710ReceiptEnforcer is ICaveatEnforcer {
         if (execTarget != leaf.target) revert ExecutionIntentMismatch();
 
         IPAER.PackedMandateState memory st = paer.getMandateState(ci.mandateId);
+        _validateCompactEnvelope(ci.mandateId, st.cfg, ci.daMode, ci.daCommitment);
         _validateInnerCalldata(st.cfg, execValue, ci.maxRawOutflow, leaf, innerData);
 
         address watchedSpender = (leaf.spendAsset != address(0) && leaf.spendAsset == leaf.target)
@@ -208,6 +213,28 @@ contract ERC7710ReceiptEnforcer is ICaveatEnforcer {
         uint256 retInflow = (leaf.returnAsset != address(0) && retPost > retPre) ? (retPost - retPre) : 0;
 
         paer.commitEnforcedAction(intent, leaf, policyProof, sel, effOutflow, retInflow, agentSig);
+    }
+
+    function _validateCompactEnvelope(
+        bytes32 mandateId,
+        uint32 cfg,
+        uint8 daMode,
+        bytes32 daCommitment
+    ) internal pure {
+        if ((cfg & FLAG_REQUIRE_COUNTERPARTY_SIG) != 0) {
+            revert IPAER.InvalidCounterpartySignature(mandateId, address(0));
+        }
+        if (daMode == DA_NONE) {
+            if (daCommitment != bytes32(0)) {
+                revert IPAER.InvalidDACommitment(daMode, bytes32(0), daCommitment);
+            }
+        } else if (daMode == DA_CIDV1) {
+            if (daCommitment == bytes32(0)) {
+                revert IPAER.InvalidDACommitment(daMode, bytes32(uint256(1)), bytes32(0));
+            }
+        } else {
+            revert IPAER.InvalidDACommitment(daMode, daCommitment, bytes32(0));
+        }
     }
 
     function _readBalances(

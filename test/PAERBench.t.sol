@@ -550,6 +550,10 @@ contract PAERBench is Test {
             paer.anchorReceipt(r, fHead, _signP256(PK_R1_8004_FAIL, _rcptDig(r), false), "", "");
             fHead = bytes32(bytes12(r.receiptHead));
         }
+        vm.startPrank(principalEOA);
+        validator8004.configureLineageAgent(idR18004Pass, 77, address(this));
+        validator8004.configureLineageAgent(idR18004Fail, 78, address(0));
+        vm.stopPrank();
 
         // Initialize Baseline 1 (5 external ERC-7710 caveat contracts with pre-initialized non-zero slots)
         cavTargets = new CaveatAllowedTargets();
