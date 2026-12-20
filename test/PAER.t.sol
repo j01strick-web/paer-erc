@@ -1945,10 +1945,11 @@ contract PAERTest is Test {
             _policyProof(leaves, 0),
             _signP256(pkCo, _intentDigest(iCo), false)
         );
+        bytes memory termsCo = abi.encode(paer.rotationRootOf(mCo));
         vm.expectRevert(abi.encodeWithSelector(IPAER.InvalidCounterpartySignature.selector, mCo, address(0)));
         delMgr.redeemSingle(
             enforcer7710,
-            abi.encode(paer.rotationRootOf(mCo)),
+            termsCo,
             argsCo,
             bytes32(0),
             execCalldata,
