@@ -1917,85 +1917,62 @@ contract PAERTest is Test {
 
     function test_F2_ERC7710_BlocksCounterpartyCoSigBypass_And_MalformedDACommitment() public {
         (IPAER.PolicyLeaf[] memory leaves, bytes32 polRoot) = _defaultFourLeafPolicy();
+        bytes32[] memory proof0 = _policyProof(leaves, 0);
         bytes memory innerSwap = abi.encodeCall(
             MockDirectSwapPool.swapExact,
             (address(vault), usdc, weth, 100e6, 0.05 ether)
         );
         bytes memory execCalldata = abi.encodePacked(address(swapPool), uint256(0), innerSwap);
 
-        uint256 pkCo = PK_R1_ROOT + 430;
-        bytes32 mCo = paer.registerMandate(
-            0x02,
-            6,
-            0xE000,
-            _encodeP256PubKey(pkCo),
-            principalEOA,
-            address(vault),
-            cpEOA,
-            polRoot,
-            0x0f,
-            _defaultGuard(500, 5_000),
-            bytes32("F2-COSIG")
-        );
-        IPAER.ActionIntent memory iCo =
-            _mkIntent(mCo, 1, _genesisHead(mCo), address(swapPool), 0, innerSwap, 100e6, 0.04 ether);
-        bytes memory argsCo = abi.encode(
-            _toCompact(iCo),
-            leaves[0],
-            _policyProof(leaves, 0),
-            _signP256(pkCo, _intentDigest(iCo), false)
-        );
-        bytes memory termsCo = abi.encode(paer.rotationRootOf(mCo));
-        vm.expectRevert(abi.encodeWithSelector(IPAER.InvalidCounterpartySignature.selector, mCo, address(0)));
-        delMgr.redeemSingle(
-            enforcer7710,
-            termsCo,
-            argsCo,
-            bytes32(0),
-            execCalldata,
-            keccak256("del-co"),
-            address(vault)
-        );
+        // 1) Mandate with FLAG_REQUIRE_COUNTERPARTY_SIG (0xE000) cannot bypass co-sig via CompactIntent
+        {
+            bytes32 mCo = _registerR1WithCounterparty(
+                PK_R1_ROOT + 430, 6, 0xE000, principalEOA, cpEOA, polRoot, 0x0f, _defaultGuard(500, 5_000), bytes32("F2-COSIG")
+            );
+            bytes memory termsCo = abi.encode(paer.rotationRootOf(mCo));
+            IPAER.ActionIntent memory iCo =
+                _mkIntent(mCo, 1, _genesisHead(mCo), address(swapPool), 0, innerSwap, 100e6, 0.04 ether);
+            bytes memory argsCo = _encode7710Args(iCo, leaves[0], proof0, PK_R1_ROOT + 430);
+            _expect7710Revert(
+                termsCo,
+                argsCo,
+                execCalldata,
+                keccak256("del-co"),
+                abi.encodeWithSelector(IPAER.InvalidCounterpartySignature.selector, mCo, address(0))
+            );
+        }
 
-        uint256 pkStd = PK_R1_ROOT + 431;
-        bytes32 mStd = _registerR1Mandate(
-            pkStd, 6, STD_LOCKS, principalEOA, polRoot, 0x0f, _defaultGuard(500, 5_000), bytes32("F2-DA")
-        );
-        bytes memory termsStd = abi.encode(paer.rotationRootOf(mStd));
+        // 2) Standard single-sig mandate rejects malformed DA modes/commitments in beforeHook
+        {
+            bytes32 mStd = _registerR1Mandate(
+                PK_R1_ROOT + 431, 6, STD_LOCKS, principalEOA, polRoot, 0x0f, _defaultGuard(500, 5_000), bytes32("F2-DA")
+            );
+            bytes memory termsStd = abi.encode(paer.rotationRootOf(mStd));
+            IPAER.ActionIntent memory bad =
+                _mkIntent(mStd, 1, _genesisHead(mStd), address(swapPool), 0, innerSwap, 100e6, 0.04 ether);
 
-        IPAER.ActionIntent memory iBadNone =
-            _mkIntent(mStd, 1, _genesisHead(mStd), address(swapPool), 0, innerSwap, 100e6, 0.04 ether);
-        iBadNone.daMode = 0x00;
-        iBadNone.daCommitment = keccak256("non-zero-on-da-none");
-        bytes memory argsBadNone = abi.encode(
-            _toCompact(iBadNone),
-            leaves[0],
-            _policyProof(leaves, 0),
-            _signP256(pkStd, _intentDigest(iBadNone), false)
-        );
-        vm.expectRevert(
-            abi.encodeWithSelector(IPAER.InvalidDACommitment.selector, uint8(0x00), bytes32(0), iBadNone.daCommitment)
-        );
-        delMgr.redeemSingle(
-            enforcer7710, termsStd, argsBadNone, bytes32(0), execCalldata, keccak256("del-da0"), address(vault)
-        );
+            bad.daMode = 0x00;
+            bad.daCommitment = keccak256("non-zero-on-da-none");
+            bytes memory args0 = _encode7710Args(bad, leaves[0], proof0, PK_R1_ROOT + 431);
+            _expect7710Revert(
+                termsStd,
+                args0,
+                execCalldata,
+                keccak256("del-da0"),
+                abi.encodeWithSelector(IPAER.InvalidDACommitment.selector, uint8(0x00), bytes32(0), bad.daCommitment)
+            );
 
-        IPAER.ActionIntent memory iBadCid =
-            _mkIntent(mStd, 1, _genesisHead(mStd), address(swapPool), 0, innerSwap, 100e6, 0.04 ether);
-        iBadCid.daMode = 0x02;
-        iBadCid.daCommitment = bytes32(0);
-        bytes memory argsBadCid = abi.encode(
-            _toCompact(iBadCid),
-            leaves[0],
-            _policyProof(leaves, 0),
-            _signP256(pkStd, _intentDigest(iBadCid), false)
-        );
-        vm.expectRevert(
-            abi.encodeWithSelector(IPAER.InvalidDACommitment.selector, uint8(0x02), bytes32(uint256(1)), bytes32(0))
-        );
-        delMgr.redeemSingle(
-            enforcer7710, termsStd, argsBadCid, bytes32(0), execCalldata, keccak256("del-da2"), address(vault)
-        );
+            bad.daMode = 0x02;
+            bad.daCommitment = bytes32(0);
+            bytes memory args2 = _encode7710Args(bad, leaves[0], proof0, PK_R1_ROOT + 431);
+            _expect7710Revert(
+                termsStd,
+                args2,
+                execCalldata,
+                keccak256("del-da2"),
+                abi.encodeWithSelector(IPAER.InvalidDACommitment.selector, uint8(0x02), bytes32(uint256(1)), bytes32(0))
+            );
+        }
     }
 
     // =========================================================================
@@ -2182,6 +2159,53 @@ contract PAERTest is Test {
             daMode: a.daMode,
             daCommitment: a.daCommitment
         });
+    }
+
+    function _registerR1WithCounterparty(
+        uint256 privKey,
+        uint8 scaleExp,
+        uint16 cfgFlags,
+        address principal,
+        address counterparty,
+        bytes32 polRoot,
+        uint256 leafMask,
+        IPAER.MandateGuard memory guard,
+        bytes32 salt
+    ) internal returns (bytes32) {
+        return paer.registerMandate(
+            0x02,
+            scaleExp,
+            cfgFlags,
+            _encodeP256PubKey(privKey),
+            principal,
+            address(vault),
+            counterparty,
+            polRoot,
+            leafMask,
+            guard,
+            salt
+        );
+    }
+
+    function _encode7710Args(
+        IPAER.ActionIntent memory a,
+        IPAER.PolicyLeaf memory leaf,
+        bytes32[] memory proof,
+        uint256 privKey
+    ) internal view returns (bytes memory) {
+        bytes memory sig = _signP256(privKey, _intentDigest(a), false);
+        return abi.encode(_toCompact(a), leaf, proof, sig);
+    }
+
+    function _expect7710Revert(
+        bytes memory terms,
+        bytes memory args,
+        bytes memory execCalldata,
+        bytes32 delHash,
+        bytes memory expectedErr
+    ) internal {
+        vm.expectRevert(expectedErr);
+        delMgr.redeemSingle(enforcer7710, terms, args, bytes32(0), execCalldata, delHash, address(vault));
     }
 
     function _mkIntent(

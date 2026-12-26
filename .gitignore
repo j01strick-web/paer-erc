@@ -2,10 +2,10 @@
 out/
 cache/
 broadcast/
-.gas-snapshot
-gas-report.txt
-bench-logs.txt
-sim-report.json
+/.gas-snapshot
+/gas-report.txt
+/bench-logs.txt
+/sim-report.json
 
 # Python & OS artifacts
 __pycache__/
